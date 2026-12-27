@@ -706,7 +706,7 @@ def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
         lines.append(kv("Disco", f"{dbar} {fmt_pct(st, d.used, d.total)}  {st.dim(human_bytes(d.used) + ' / ' + human_bytes(d.total))}  {st.bold_white(mount)}{src}"))
 
     lines.append("")
-    lines.append(st.dim("  q / Ctrl+C para salir  •  fflive"))
+    lines.append(st.dim("  ESC / q / Ctrl+C para salir  •  fflive"))
     return lines
 # -------------------------
 # Terminal / image helpers
@@ -1081,6 +1081,18 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
                     if ch in ("q", "Q", "\x03"):
                         stop["flag"] = True
                         break
+                    if ch == "\x1b":
+                        # Bare ESC quits; if followed by more chars it's an escape sequence
+                        r2, _, _ = select.select([sys.stdin], [], [], 0.05)
+                        if not r2:
+                            stop["flag"] = True
+                            break
+                        # consume escape sequence
+                        try:
+                            while select.select([sys.stdin], [], [], 0)[0]:
+                                sys.stdin.read(1)
+                        except Exception:
+                            pass
                 # else timeout loop
     finally:
         sys.stdout.write("\033[?2026l\033[?25h\033[0m")
