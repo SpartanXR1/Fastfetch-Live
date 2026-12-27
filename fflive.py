@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 import argparse
 import fcntl
@@ -18,6 +18,7 @@ import select
 import signal
 import struct
 import subprocess
+import tempfile
 import sys
 import termios
 import time
@@ -746,14 +747,30 @@ def read_packages() -> str:
     return ", ".join(parts)
 
 
-def read_packages_cached(ttl: float = 60.0) -> str:
+def read_packages_cached(ttl: float = 300.0) -> str:
     now = time.time()
     ts = float(_packages_cache.get("ts", 0.0) or 0.0)
     if now - ts < ttl and _packages_cache.get("value"):
         return str(_packages_cache["value"])
+    cache_path = os.path.join(tempfile.gettempdir(), "fflive-packages-cache.txt")
+    # disk cache (speeds up startup)
+    try:
+        st = os.stat(cache_path)
+        if now - st.st_mtime < ttl:
+            val = Path(cache_path).read_text(encoding="utf-8", errors="ignore").strip()
+            if val:
+                _packages_cache["value"] = val
+                _packages_cache["ts"] = now
+                return val
+    except Exception:
+        pass
     val = read_packages()
     _packages_cache["value"] = val
     _packages_cache["ts"] = now
+    try:
+        Path(cache_path).write_text(val, encoding="utf-8")
+    except Exception:
+        pass
     return val
 
 
@@ -1000,49 +1017,92 @@ def read_process_count() -> Optional[int]:
         return None
 
 
-def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None) -> Tuple[Snapshot, List[Tuple[str, List[int]]]]:
+_static_cache: Dict[str, object] = {}
+
+
+def _collect_static() -> Dict[str, object]:
+    if _static_cache:
+        return _static_cache
     u = platform_uname()
+    hostname = u.get("nodename", "") or ""
+    username = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    os_arch = read_os_arch()
+    os_name = read_os_name()
+    os_name_full = f"{os_name} {os_arch}".strip() if os_arch and os_arch not in os_name else os_name
+    host = read_host()
+    kernel = f"{u.get('sysname', 'Linux')} {u.get('release', '')}".strip()
+    shell = read_shell()
+    if shell:
+        sh_ver = _run_cmd_host([shell, "--version"], timeout=1)
+        if sh_ver:
+            m = re.search(r"(\d+\.\d+(?:\.\d+)?)", sh_ver)
+            if m and m.group(1) not in shell:
+                shell = f"{shell} {m.group(1)}"
+    de, wm = read_de_wm()
+    if de and wm and de.lower() in wm.lower():
+        de = ""
+    if de and de.lower() in ("niri", "sway", "hyprland", "i3", "bspwm", "dwm", "awesome", "qtile", "xmonad"):
+        de = ""
+    term = read_terminal()
+    cpu_model = read_cpu_model()
+    cpu_cores, cpu_threads = count_cpu_cores()
+    cpu_freq_min_mhz, cpu_freq_max_mhz = read_cpu_freq_limits_mhz()
+    displays = read_displays()
+    locale = read_locale()
+    _static_cache.update({
+        "hostname": hostname,
+        "username": username,
+        "os_arch": os_arch,
+        "os_name": os_name_full,
+        "host": host,
+        "kernel": kernel,
+        "shell": shell,
+        "de": de,
+        "wm": wm,
+        "term": term,
+        "cpu_model": cpu_model,
+        "cpu_cores": cpu_cores,
+        "cpu_threads": cpu_threads,
+        "cpu_freq_min_mhz": cpu_freq_min_mhz,
+        "cpu_freq_max_mhz": cpu_freq_max_mhz,
+        "displays": displays,
+        "locale": locale,
+    })
+    return _static_cache
+
+
+def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None) -> Tuple[Snapshot, List[Tuple[str, List[int]]]]:
     cpu_stat = read_cpu_stat()
     cpu_usage = cpu_usage_percents(prev_cpu_stat, cpu_stat) if prev_cpu_stat else {}
 
+    stc = _collect_static()
     snap = Snapshot()
-    snap.hostname = u.get("nodename", "")
-    snap.username = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
-    snap.os_arch = read_os_arch()
-    os_name = read_os_name()
-    snap.os_name = f"{os_name} {snap.os_arch}".strip() if snap.os_arch and snap.os_arch not in os_name else os_name
-    snap.host = read_host()
-    # Fastfetch shows "Linux <release>" for kernel
-    snap.kernel = f"{u.get('sysname', 'Linux')} {u.get('release', '')}".strip()
+    snap.hostname = str(stc.get("hostname", ""))
+    snap.username = str(stc.get("username", ""))
+    snap.os_arch = str(stc.get("os_arch", ""))
+    snap.os_name = str(stc.get("os_name", ""))
+    snap.host = str(stc.get("host", ""))
+    snap.kernel = str(stc.get("kernel", ""))
     snap.uptime_s = read_uptime_seconds()
-    snap.shell = read_shell()
-    # make shell prettier like "zsh 5.9" if possible
-    if snap.shell:
-        sh_ver = _run_cmd_host([snap.shell, "--version"], timeout=1)
-        if sh_ver:
-            m = re.search(r"(\d+\.\d+(?:\.\d+)?)", sh_ver)
-            if m and m.group(1) not in snap.shell:
-                snap.shell = f"{snap.shell} {m.group(1)}"
-    snap.de, snap.wm = read_de_wm()
-    # Avoid duplicating WM as DE (niri/sway/hyprland are WMs, not DEs)
-    if snap.de and snap.wm and snap.de.lower() in snap.wm.lower():
-        snap.de = ""
-    if snap.de and snap.de.lower() in ("niri", "sway", "hyprland", "i3", "bspwm", "dwm", "awesome", "qtile", "xmonad"):
-        snap.de = ""
-    snap.term = read_terminal()
+    snap.shell = str(stc.get("shell", ""))
+    snap.de = str(stc.get("de", ""))
+    snap.wm = str(stc.get("wm", ""))
+    snap.term = str(stc.get("term", ""))
     snap.packages = read_packages_cached()
-    snap.cpu_model = read_cpu_model()
-    snap.cpu_cores, snap.cpu_threads = count_cpu_cores()
+    snap.cpu_model = str(stc.get("cpu_model", ""))
+    snap.cpu_cores = int(stc.get("cpu_cores", 0) or 0)
+    snap.cpu_threads = int(stc.get("cpu_threads", 0) or 0)
     snap.cpu_freqs_khz = read_cpu_freqs_khz()
-    snap.cpu_freq_min_mhz, snap.cpu_freq_max_mhz = read_cpu_freq_limits_mhz()
+    snap.cpu_freq_min_mhz = stc.get("cpu_freq_min_mhz")  # type: ignore[assignment]
+    snap.cpu_freq_max_mhz = stc.get("cpu_freq_max_mhz")  # type: ignore[assignment]
     snap.cpu_temp = read_cpu_temp()
     snap.loadavg = read_loadavg()
     snap.mem = read_meminfo()
     snap.gpu = read_gpu_info()
     snap.disks = read_disks()
-    snap.displays = read_displays()
+    snap.displays = list(stc.get("displays") or [])
     snap.local_ip = read_local_ip()
-    snap.locale = read_locale()
+    snap.locale = str(stc.get("locale", ""))
     snap.battery = read_battery()
     snap.processes = read_process_count()
 
@@ -1869,7 +1929,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
 
     # initial CPU stat sample
     prev_stat = read_cpu_stat()
-    time.sleep(0.2 if once else min(0.3, interval))
+    time.sleep(0.1 if once else min(0.15, interval))
 
     if once:
         snap, _cur = collect_snapshot(prev_stat)

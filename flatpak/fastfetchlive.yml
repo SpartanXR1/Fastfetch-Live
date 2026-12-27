@@ -21,6 +21,7 @@ modules:
       - install -Dm755 lspci-host /app/bin/lspci
       - install -Dm644 org.fastfetchlive.fflive.metainfo.xml /app/share/metainfo/org.fastfetchlive.fflive.metainfo.xml
       - install -Dm644 org.fastfetchlive.fflive.desktop /app/share/applications/org.fastfetchlive.fflive.desktop
+      - install -Dm644 org.fastfetchlive.fflive.png /app/share/icons/hicolor/512x512/apps/org.fastfetchlive.fflive.png
     sources:
       - type: file
         path: ../fflive.py
@@ -28,6 +29,8 @@ modules:
         path: org.fastfetchlive.fflive.metainfo.xml
       - type: file
         path: org.fastfetchlive.fflive.desktop
+      - type: file
+        path: org.fastfetchlive.fflive.png
       - type: script
         dest-filename: fflive
         commands:
