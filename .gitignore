@@ -2,3 +2,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .dev-action/
+
+# Pruebas
+tests/
+
+# Flatpak (manifiestos/bundles/build local)
+flatpak/
+.flatpak-builder/
