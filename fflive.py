@@ -1214,8 +1214,20 @@ def _icon_label(st: Style, icon: str, label: str, width: int = 14) -> str:
     return st.key(padded)
 
 
-def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) -> List[str]:
+def _bar_width_for(available: int) -> int:
+    # Thinner bars on narrow/responsive terminals so lines fit without wrapping/scroll.
+    if available >= 78:
+        return 18
+    if available >= 62:
+        return 12
+    if available >= 50:
+        return 8
+    return 6
+
+
+def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, bar_width: int = 18) -> List[str]:
     lines: List[str] = []
+    bw = max(6, bar_width)
 
     # Title
     user = snap.username or "user"
@@ -1248,9 +1260,12 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) ->
     for disp in snap.displays:
         lines.append(kv("󰍹", "Pantalla", disp))
 
-    lines.append("")
-    lines.append(st.section("▸ Recursos"))
-    lines.append(st.muted("·" * 14))
+    if bw <= 10:
+        lines.append(st.section("▸ Recursos"))
+    else:
+        lines.append("")
+        lines.append(st.section("▸ Recursos"))
+        lines.append(st.muted("·" * 14))
 
     # CPU
     cpu_val = snap.cpu_model
@@ -1266,9 +1281,15 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) ->
 
     # CPU usage bar
     cpu_p = snap.cpu_usage_total
-    cpu_bar_s = _fmt_bar_pct(st, cpu_p, 100.0, width=18)
+    cpu_bar_s = _fmt_bar_pct(st, cpu_p, 100.0, width=bw)
     la1, la5, la15 = snap.loadavg
-    load_s = f"  {st.muted('load')} {st.value(f'{la1:.2f} {la5:.2f} {la15:.2f}')}" if any(v > 0 for v in snap.loadavg) else ""
+    if any(v > 0 for v in snap.loadavg):
+        if bw <= 10:
+            load_s = f"  {st.muted('load')} {st.value(f'{la1:.2f}')}"
+        else:
+            load_s = f"  {st.muted('load')} {st.value(f'{la1:.2f} {la5:.2f} {la15:.2f}')}"
+    else:
+        load_s = ""
     lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU')}{st.sep('  ›  ')}{cpu_bar_s}{load_s}")
 
     # GPU
@@ -1288,12 +1309,12 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) ->
 
     # RAM
     mu, mt = mem_used(snap.mem)
-    lines.append(f"{_icon_label(st, '', 'RAM')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, mu, mt, width=18)}")
+    lines.append(f"{_icon_label(st, '', 'RAM')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, mu, mt, width=bw)}")
 
     # Swap
     su, stt = swap_used(snap.mem)
     if stt > 0:
-        lines.append(f"{_icon_label(st, '󰓡', 'Swap')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, su, stt, width=18)}")
+        lines.append(f"{_icon_label(st, '󰓡', 'Swap')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, su, stt, width=bw)}")
     else:
         lines.append(kv("󰓡", "Swap", "Disabled"))
 
@@ -1301,7 +1322,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) ->
     shown = [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]
     for d in shown:
         label = f"Disco {d.mount}".rstrip()
-        bar_s = _fmt_bar_used_total(st, d.used, d.total, width=18)
+        bar_s = _fmt_bar_used_total(st, d.used, d.total, width=bw)
         extra = f" - {d.fstype}" if d.fstype else ""
         lines.append(f"{_icon_label(st, '', label)}{st.sep('  ›  ')}{bar_s}{st.value(extra)}")
 
@@ -1322,10 +1343,10 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) ->
             col = "#e0af68"
         else:
             col = "#f7768e"
-        filled = int(round((p / 100.0) * 18))
-        filled = max(0, min(18, filled))
+        filled = int(round((p / 100.0) * bw))
+        filled = max(0, min(bw, filled))
         elapsed = "█" * filled
-        remaining = "░" * (16 - filled)
+        remaining = "░" * (bw - filled)
         if st.enabled:
             bar_s = st._fg(col, elapsed) + st._fg("#3b4261", remaining)
             pct_s = st._fg(col, f"({p:.0f}%)")
@@ -1338,14 +1359,16 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) ->
     if snap.processes is not None:
         lines.append(kv("", "Procesos", str(snap.processes)))
 
-    lines.append("")
+    if bw > 10:
+        lines.append("")
     if snap.local_ip:
         lines.append(kv("󰩟", "Red", snap.local_ip))
     if snap.locale:
         lines.append(kv("", "Idioma", snap.locale))
 
     if show_exit_hint:
-        lines.append("")
+        if bw > 10:
+            lines.append("")
         lines.append(st.muted("Presiona ESC para salir"))
 
     return lines
@@ -1844,7 +1867,9 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
 
     if once:
         snap, _cur = collect_snapshot(prev_stat)
-        for line in build_info_lines(snap, st):
+        cols_now = get_term_size()[1]
+        bw = _bar_width_for(max(10, cols_now - 2))
+        for line in build_info_lines(snap, st, bar_width=bw):
             print(line)
         return 0
 
@@ -1853,7 +1878,9 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
         while True:
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
-            for line in build_info_lines(snap, st):
+            cols_now = get_term_size()[1]
+            bw = _bar_width_for(max(10, cols_now - 2))
+            for line in build_info_lines(snap, st, bar_width=bw):
                 print(line)
             print("---")
             time.sleep(interval)
@@ -1882,6 +1909,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
     img_cols_span = 0
     img_rows_span = 0
     info_col = 2
+    info_row_start = 1
+    force_stacked = False
     last_rows, last_cols = 0, 0
 
     try:
@@ -1894,6 +1923,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                 img_cols_span = 0
                 img_rows_span = 0
                 info_col = 2
+                info_row_start = 1
+                force_stacked = False
                 # clear text and kitty graphics
                 sys.stdout.write("\033[2J\033[H\033_Ga=d,d=A\033\\")
                 sys.stdout.flush()
@@ -1901,17 +1932,20 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
 
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
-            info = build_info_lines(snap, st, show_exit_hint=True)
+            _provisional_avail = max(10, cols_now - 2)
+            info = build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(_provisional_avail))
             # Pre-wrap with a conservative width; refined after layout is known.
             if not first:
                 available = max(10, cols_now - info_col - 2)
-                # Self-heal: if side-by-side is too cramped, fall back to no-image
-                if info_col > 2 and available < 30:
+                # Self-heal: if side-by-side is too cramped, fall back to stacked/no-image
+                if info_col > 2 and available < 24:
                     first = True
                     prev_info = []
                     img_cols_span = 0
                     img_rows_span = 0
                     info_col = 2
+                    info_row_start = 1
+                    force_stacked = True
                     sys.stdout.write("\033[2J\033[H\033_Ga=d,d=A\033\\")
                     sys.stdout.flush()
                     available = max(10, cols_now - info_col - 2)
@@ -1920,7 +1954,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
             if first:
                 # Size image to match the full info height
                 # If terminal is too narrow for side-by-side, skip image (responsive)
-                if image_path and cols_now >= 96:
+                if image_path and cols_now >= 58 and not force_stacked:
                     rows_now, cols_now, _xp, _yp = get_term_size()
                     aspect = image_aspect(image_path) or (700 / 1358)  # width/height
                     cw, ch = cell_pixel_size()
@@ -1930,7 +1964,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     # compute cols from aspect using cell ratio
                     img_cols_target = max(10, int(img_rows_target * aspect * (ch / max(1, cw))))
                     # Responsive: reserve enough width for info so it doesn't get cut.
-                    min_info_width = 56 if cols_now >= 110 else (48 if cols_now >= 90 else (38 if cols_now >= 70 else 30))
+                    min_info_width = 52 if cols_now >= 110 else (44 if cols_now >= 90 else (34 if cols_now >= 72 else 26))
                     max_img_cols = max(8, cols_now - min_info_width - 4)
                     if img_cols_target > max_img_cols:
                         img_cols_target = max_img_cols
@@ -1986,7 +2020,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                             img_rows_span = len(half)
                             info_col = img_cols_target + 4
                             available = max(10, cols_now - info_col - 2)
-                            info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
+                            info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
                             out: List[str] = []
                             out.append("\033[?2026h")
                             for i, img_line in enumerate(half):
@@ -2016,7 +2050,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
 
                     if first and image_payload:
                         available = max(10, cols_now - info_col - 2)
-                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
+                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
                         out: List[str] = []
                         out.append("\033[?2026h")
                         out.append("\033[1;1H")
@@ -2047,7 +2081,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     elif first and not image_payload:
                         # no image, just draw info
                         available = max(10, cols_now - info_col - 2)
-                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
+                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
                         out: List[str] = []
                         out.append("\033[?2026h")
                         for i, line in enumerate(info):
@@ -2061,21 +2095,50 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                         first = False
                         prev_info = list(info)
                 else:
-                    # no image path
+                    # Narrow/responsive: no side-by-side. Try stacked (image on top) so image is still visible.
+                    stacked = None
+                    if image_path and cols_now >= 40:
+                        aspect = image_aspect(image_path) or (700 / 1358)
+                        cw, ch = cell_pixel_size()
+                        max_img_cols = max(10, cols_now - 4)
+                        # smaller image in stacked mode so info still fits without scrolling
+                        img_rows_target = max(6, min(12, max(6, int(max_img_cols / max(0.01, aspect) * (cw / max(1, ch))))))
+                        img_cols_target = max(10, min(max_img_cols, int(img_rows_target * aspect * (ch / max(1, cw)))))
+                        # try halfblock (text) for stacked mode - simple and compatible
+                        stacked = render_halfblock(image_path, img_cols_target, img_rows_target)
+                        if stacked:
+                            img_cols_span = img_cols_target
+                            img_rows_span = len(stacked)
+                            info_col = 2
+                            info_row_start = img_rows_span + 1
+                        else:
+                            img_cols_span = 0
+                            img_rows_span = 0
+                            info_col = 2
+                            info_row_start = 1
                     available = max(10, cols_now - info_col - 2)
-                    info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
+                    info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
                     out: List[str] = []
                     out.append("\033[?2026h")
+                    if stacked:
+                        for i, img_line in enumerate(stacked):
+                            out.append(f"\033[{i+1};1H\033[K")
+                            out.append(img_line)
                     for i, line in enumerate(info):
-                        row = i + 1
+                        row = info_row_start + i
                         clear_col = 1 if info_col <= 2 else info_col
                         out.append(f"\033[{row};{clear_col}H\033[K")
                         out.append(line)
+                    total_rows = info_row_start - 1 + len(info)
+                    for i in range(total_rows, info_row_start - 1 + max(len(info), len(prev_info))):
+                        out.append(f"\033[{i+1};1H\033[K")
+                    out.append(f"\033[{total_rows + 1};1H")
                     out.append("\033[?2026l")
                     sys.stdout.write("".join(out))
                     sys.stdout.flush()
                     first = False
                     prev_info = list(info)
+                    force_stacked = False
             else:
                 # Update only changed info lines (values/graphs only) - never touch image
                 out: List[str] = []
@@ -2085,13 +2148,13 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     old_line = prev_info[i] if i < len(prev_info) else None
                     if new_line == old_line:
                         continue
-                    row = i + 1
+                    row = info_row_start + i
                     clear_col = 1 if info_col <= 2 else info_col
                     out.append(f"\033[{row};{clear_col}H\033[K")
                     out.append(new_line)
                 if out:
                     out.insert(0, "\033[?2026h")
-                    out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
+                    out.append(f"\033[{info_row_start + max(len(info), 1) - 1 + 1};1H")
                     out.append("\033[?2026l")
                     sys.stdout.write("".join(out))
                     sys.stdout.flush()
@@ -2128,7 +2191,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
     finally:
         sys.stdout.write("\033[?2026l\033[?25h\033[0m")
         # move cursor below frame
-        final_row = max(len(prev_info), img_rows_span) + 2
+        final_row = (info_row_start - 1) + max(len(prev_info), 1) + 2
         sys.stdout.write(f"\033[{final_row};1H\n")
         sys.stdout.flush()
         _restore_term(fd, old_term)
