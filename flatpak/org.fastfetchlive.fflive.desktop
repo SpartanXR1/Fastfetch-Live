@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Fastfetch Live
-Comment=Monitor del sistema en vivo para terminal
-Exec=fflive
-Icon=org.fastfetchlive.fflive
-Terminal=true
-Categories=System;Monitor;ConsoleOnly;
-Keywords=system;monitor;cpu;ram;fastfetch;
