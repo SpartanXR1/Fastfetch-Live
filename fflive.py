@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.4"
+__version__ = "0.0.5"
 
 import argparse
 import fcntl
@@ -1384,9 +1384,9 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
     shown = [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]
     for d in shown:
         bar_s = _fmt_bar_used_total(st, d.used, d.total, width=bw)
-        extra = f" - {d.fstype}" if d.fstype else ""
-        mount_s = st.value(d.mount)
-        lines.append(f"{_icon_label(st, '', 'Disco')}{st.sep('  ›  ')}{mount_s}{bar_s}{st.value(extra)}")
+        disk_name = os.path.basename(d.source) if d.source else d.mount
+        name_s = st.value(disk_name)
+        lines.append(f"{_icon_label(st, '', 'Disco')}{st.sep('  ›  ')}{name_s}{bar_s}")
 
     # Battery (laptop)
     b = snap.battery
@@ -1720,10 +1720,7 @@ def visible_len(s: str) -> int:
 
 def wrap_ansi(s: str, max_w: int) -> list[str]:
     """Wrap string to max visible width, preserving ANSI escape codes.
-
-    Hard-wraps at character boundaries (no word-wrap) to guarantee no overflow.
-    Carries active SGR state across continuation chunks.
-    """
+    Prefers word breaks when possible."""
     if max_w <= 0:
         return [s]
     if visible_len(s) <= max_w:
@@ -1748,18 +1745,47 @@ def wrap_ansi(s: str, max_w: int) -> list[str]:
             i = j
             continue
 
-        ch_w = _char_width(s[i])
+        ch = s[i]
+        ch_w = _char_width(ch)
         if vis + ch_w > max_w and vis > 0:
-            if active_sgr:
-                cur.append("\033[0m")
-            out.append("".join(cur))
-            cur = []
-            if active_sgr:
-                cur.append(active_sgr)
-            vis = 0
-            continue
+            break_idx = None
+            for k in range(len(cur) - 1, -1, -1):
+                item = cur[k]
+                if len(item) == 1 and item == " ":
+                    break_idx = k
+                    break
+            if break_idx is not None:
+                left = cur[:break_idx]
+                right = cur[break_idx + 1:]
+                sgr = ""
+                for item in left:
+                    if item.startswith("\x1b[") and item.endswith("m"):
+                        sgr = "" if item == "\033[0m" else item
+                if sgr:
+                    left.append("\033[0m")
+                out.append("".join(left))
+                cur = []
+                active_sgr = sgr
+                if active_sgr:
+                    cur.append(active_sgr)
+                cur.extend(right)
+                vis = 0
+                for item in right:
+                    if item.startswith("\x1b["):
+                        continue
+                    vis += _char_width(item) if len(item) == 1 else visible_len(item)
+                continue
+            else:
+                if active_sgr:
+                    cur.append("\033[0m")
+                out.append("".join(cur))
+                cur = []
+                if active_sgr:
+                    cur.append(active_sgr)
+                vis = 0
+                continue
 
-        cur.append(s[i])
+        cur.append(ch)
         vis += ch_w
         i += 1
 
@@ -1806,7 +1832,8 @@ def fit_info_lines(lines: List[str], max_width: int) -> List[str]:
 
 
 def _wrap_ansi_with_continuation(s: str, first_width: int, rest_width: int, indent: int) -> List[str]:
-    """Wrap ANSI string: first line gets first_width, rest get rest_width with indent spaces."""
+    """Wrap ANSI string: first line gets first_width, rest get rest_width with indent spaces.
+    Prefers breaking at spaces (no mid-word splits) when possible."""
     out: List[str] = []
     cur: list[str] = []
     vis = 0
@@ -1827,21 +1854,59 @@ def _wrap_ansi_with_continuation(s: str, first_width: int, rest_width: int, inde
             i = j
             continue
 
-        ch_w = _char_width(s[i])
+        ch = s[i]
+        ch_w = _char_width(ch)
         if vis + ch_w > limit and vis > 0:
-            if active_sgr:
-                cur.append("\033[0m")
-            out.append("".join(cur))
-            cur = []
-            if indent > 0:
-                cur.append(" " * indent)
-            if active_sgr:
-                cur.append(active_sgr)
-            vis = 0
-            limit = rest_width
-            continue
+            # Prefer word break: find last space in cur
+            break_idx = None
+            for k in range(len(cur) - 1, -1, -1):
+                item = cur[k]
+                if len(item) == 1 and item == " ":
+                    break_idx = k
+                    break
+            if break_idx is not None:
+                left = cur[:break_idx]
+                right = cur[break_idx + 1:]  # skip space
+                # recompute active_sgr at break
+                sgr = ""
+                for item in left:
+                    if item.startswith("\x1b[") and item.endswith("m"):
+                        sgr = "" if item == "\033[0m" else item
+                if sgr:
+                    left.append("\033[0m")
+                out.append("".join(left))
+                # new line with indent + sgr + remainder
+                cur = []
+                if indent > 0:
+                    cur.append(" " * indent)
+                active_sgr = sgr
+                if active_sgr:
+                    cur.append(active_sgr)
+                cur.extend(right)
+                # recompute vis of remainder
+                vis = 0
+                for item in right:
+                    if item.startswith("\x1b["):
+                        continue
+                    vis += _char_width(item) if len(item) == 1 else visible_len(item)
+                limit = rest_width
+                # don't consume current char yet; re-check it against new line
+                continue
+            else:
+                # no space to break on: hard break
+                if active_sgr:
+                    cur.append("\033[0m")
+                out.append("".join(cur))
+                cur = []
+                if indent > 0:
+                    cur.append(" " * indent)
+                if active_sgr:
+                    cur.append(active_sgr)
+                vis = 0
+                limit = rest_width
+                continue
 
-        cur.append(s[i])
+        cur.append(ch)
         vis += ch_w
         i += 1
 
