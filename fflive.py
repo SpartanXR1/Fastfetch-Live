@@ -632,7 +632,7 @@ def fmt_pct(st: Style, used: float, total: float) -> str:
     return color_for_pct(st, p, f"{p:5.1f}%")
 
 
-def render_snapshot(snap: Snapshot, st: Style, width: int = 0) -> str:
+def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str]:
     # Build info lines (label, value) pairs
     lines: List[str] = []
     title = f"{st.bold_cyan(snap.username + '@' + snap.hostname) if snap.username else st.bold_cyan(snap.hostname)}"
@@ -717,15 +717,10 @@ def render_snapshot(snap: Snapshot, st: Style, width: int = 0) -> str:
 
     # Disks
     for i, d in enumerate(snap.disks):
-        label = "Disco" if i == 0 else "Disco"
         dbar = color_bar(st, d.used, d.total, width=22)
         mount = d.mount
         src = f" {st.dim('(' + d.source + ')')}" if d.source else ""
-        # show mount as label context for extra disks
-        if i == 0:
-            lines.append(kv(label, f"{dbar} {fmt_pct(st, d.used, d.total)}  {st.dim(human_bytes(d.used) + ' / ' + human_bytes(d.total))}  {st.bold_white(mount)}{src}"))
-        else:
-            lines.append(kv("Disco", f"{dbar} {fmt_pct(st, d.used, d.total)}  {st.dim(human_bytes(d.used) + ' / ' + human_bytes(d.total))}  {st.bold_white(mount)}{src}"))
+        lines.append(kv("Disco", f"{dbar} {fmt_pct(st, d.used, d.total)}  {st.dim(human_bytes(d.used) + ' / ' + human_bytes(d.total))}  {st.bold_white(mount)}{src}"))
 
     # Footer
     lines.append("")
@@ -749,7 +744,11 @@ def render_snapshot(snap: Snapshot, st: Style, width: int = 0) -> str:
             out.append(f"{left}  {right}")
         else:
             out.append(left.rstrip())
-    return "\n".join(out)
+    return out
+
+
+def render_snapshot(snap: Snapshot, st: Style, width: int = 0) -> str:
+    return "\n".join(render_snapshot_lines(snap, st, width=width))
 
 # -------------------------
 # Main
@@ -789,20 +788,43 @@ def run_live(interval: float, once: bool, no_color: bool) -> int:
         sys.stdout.flush()
 
     try:
+        prev_lines: List[str] = []
+        first = True
         while not stop["flag"]:
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
-            output = render_snapshot(snap, st)
+            lines = render_snapshot_lines(snap, st)
 
             if once:
-                print(output)
+                print("\n".join(lines))
                 return 0
 
-            # move cursor home and clear
-            sys.stdout.write("\033[H\033[2J")
-            sys.stdout.write(output)
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            buf: List[str] = []
+            if first or len(lines) != len(prev_lines):
+                # Full draw only on first frame or layout change
+                buf.append("\033[H\033[2J")
+                for i, line in enumerate(lines):
+                    buf.append(line)
+                    buf.append("\033[K")
+                    if i < len(lines) - 1:
+                        buf.append("\n")
+                first = False
+            else:
+                # Update only changed lines (static logo/labels stay untouched)
+                for i, line in enumerate(lines):
+                    if line != prev_lines[i]:
+                        buf.append(f"\033[{i + 1};1H")
+                        buf.append(line)
+                        buf.append("\033[K")
+                if not buf:
+                    # nothing changed; skip write
+                    pass
+            if buf:
+                # Park cursor below the frame
+                buf.append(f"\033[{len(lines) + 1};1H")
+                sys.stdout.write("".join(buf))
+                sys.stdout.flush()
+            prev_lines = lines
 
             # sleep in small chunks so Ctrl+C is responsive
             end = time.time() + interval

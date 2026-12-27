@@ -81,3 +81,23 @@ def test_format_freq():
 def test_pct():
     assert fflive.pct(50, 100) == 50.0
     assert fflive.pct(1, 0) == 0.0
+
+
+def test_render_snapshot_lines_returns_list():
+    snap = fflive.Snapshot(
+        hostname="h", username="u", os_name="Arch", kernel="k",
+        uptime_s=120, cpu_model="CPU", cpu_cores=2, cpu_threads=4,
+        cpu_freqs_khz=[2400000, 2500000], cpu_freq_min_mhz=500.0, cpu_freq_max_mhz=3000.0,
+        cpu_usage_total=10.0, cpu_usage_per_core=[10.0, 20.0],
+        loadavg=(0.1, 0.2, 0.3),
+        mem={"MemTotal": 8*1024**3, "MemAvailable": 4*1024**3, "SwapTotal": 0, "SwapFree": 0},
+        gpu=fflive.GpuInfo(name="GPU", freq_mhz=300, freq_max_mhz=950, mem_bytes=256*1024**2, mem_label="Apertura GPU (compartida)"),
+        disks=[fflive.DiskUsage(mount="/", fstype="btrfs", total=100, used=40, free=60, source="/dev/sda2")],
+    )
+    lines = fflive.render_snapshot_lines(snap, fflive.Style(enabled=False))
+    assert isinstance(lines, list)
+    assert len(lines) > 5
+    joined = "\n".join(lines)
+    assert "CPU Uso" in joined
+    assert "GPU Freq" in joined
+    assert "RAM" in joined
