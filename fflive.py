@@ -505,6 +505,11 @@ class Snapshot:
     os_name: str = ""
     kernel: str = ""
     uptime_s: float = 0.0
+    shell: str = ""
+    de: str = ""
+    wm: str = ""
+    term: str = ""
+    packages: str = ""
     cpu_model: str = ""
     cpu_cores: int = 0
     cpu_threads: int = 0
@@ -520,13 +525,114 @@ class Snapshot:
 
 
 def read_os_name() -> str:
-    text = _read_text("/etc/os-release") or ""
-    info = {}
-    for line in text.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            info[k.strip()] = v.strip().strip('"')
-    return info.get("PRETTY_NAME") or info.get("NAME") or platform_uname().get("sysname", "Linux")
+    # Prefer host os-release when running inside flatpak
+    for path in ("/run/host/etc/os-release", "/etc/os-release"):
+        text = _read_text(path)
+        if not text:
+            continue
+        info = {}
+        for line in text.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                info[k.strip()] = v.strip().strip('"')
+        name = info.get("PRETTY_NAME") or info.get("NAME")
+        if name:
+            return name
+    return platform_uname().get("sysname", "Linux")
+
+
+def _run_cmd(cmd: List[str], timeout: float = 1.5) -> Optional[str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _run_cmd_host(cmd: List[str], timeout: float = 1.5) -> Optional[str]:
+    # In flatpak, try host command via flatpak-spawn
+    out = _run_cmd(cmd, timeout=timeout)
+    if out is not None:
+        return out
+    if shutil.which("flatpak-spawn"):
+        return _run_cmd(["flatpak-spawn", "--host"] + cmd, timeout=timeout)
+    return None
+
+
+def read_shell() -> str:
+    sh = os.environ.get("SHELL", "")
+    if sh:
+        sh = os.path.basename(sh)
+    return sh
+
+
+def read_de_wm() -> Tuple[str, str]:
+    de = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or ""
+    wm = os.environ.get("XDG_SESSION_TYPE") or ""
+    # Try to get WM name more specifically
+    wm_name = os.environ.get("XDG_SESSION_DESKTOP") or ""
+    if de and wm_name and wm_name.lower() not in de.lower():
+        wm = wm_name
+    elif wm_name:
+        wm = wm_name
+    return de, wm
+
+
+def read_terminal() -> str:
+    t = os.environ.get("TERM_PROGRAM") or os.environ.get("TERMINAL") or os.environ.get("TERM") or ""
+    return t
+
+
+_packages_cache: Dict[str, object] = {"value": "", "ts": 0.0}
+
+
+def read_packages() -> str:
+    parts: List[str] = []
+
+    # pacman (native)
+    out = _run_cmd_host(["pacman", "-Qq"], timeout=2)
+    if out is not None:
+        n = len([l for l in out.splitlines() if l.strip()])
+        if n > 0:
+            parts.append(f"{n} (pacman)")
+
+    # AUR/foreign (pacman -Qm)
+    out = _run_cmd_host(["pacman", "-Qm"], timeout=2)
+    if out is not None:
+        n = len([l for l in out.splitlines() if l.strip()])
+        if n > 0:
+            parts.append(f"{n} (aur)")
+
+    # flatpak
+    out = _run_cmd_host(["flatpak", "list", "--app", "--columns=application"], timeout=2)
+    if out is not None:
+        n = len([l for l in out.splitlines() if l.strip()])
+        if n > 0:
+            parts.append(f"{n} (flatpak)")
+
+    # snap
+    out = _run_cmd_host(["snap", "list"], timeout=2)
+    if out is not None:
+        lines = [l for l in out.splitlines() if l.strip()]
+        # snap list has header
+        n = max(0, len(lines) - 1)
+        if n > 0:
+            parts.append(f"{n} (snap)")
+
+    return ", ".join(parts)
+
+
+def read_packages_cached(ttl: float = 60.0) -> str:
+    now = time.time()
+    ts = float(_packages_cache.get("ts", 0.0) or 0.0)
+    if now - ts < ttl and _packages_cache.get("value"):
+        return str(_packages_cache["value"])
+    val = read_packages()
+    _packages_cache["value"] = val
+    _packages_cache["ts"] = now
+    return val
 
 
 def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None) -> Tuple[Snapshot, List[Tuple[str, List[int]]]]:
@@ -540,6 +646,10 @@ def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None
     snap.os_name = read_os_name()
     snap.kernel = u.get("release", "")
     snap.uptime_s = read_uptime_seconds()
+    snap.shell = read_shell()
+    snap.de, snap.wm = read_de_wm()
+    snap.term = read_terminal()
+    snap.packages = read_packages_cached()
     snap.cpu_model = read_cpu_model()
     snap.cpu_cores, snap.cpu_threads = count_cpu_cores()
     snap.cpu_freqs_khz = read_cpu_freqs_khz()
@@ -638,6 +748,15 @@ def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
     lines.append(kv("OS", snap.os_name))
     lines.append(kv("Kernel", snap.kernel))
     lines.append(kv("Uptime", format_uptime(snap.uptime_s)))
+    if snap.packages:
+        lines.append(kv("Packages", snap.packages))
+    if snap.shell:
+        lines.append(kv("Shell", snap.shell))
+    if snap.de:
+        lines.append(kv("DE/WM", snap.de))
+    if snap.term:
+        lines.append(kv("Terminal", snap.term))
+    lines.append("")
     cores = f"{snap.cpu_cores}C/{snap.cpu_threads}T" if snap.cpu_cores != snap.cpu_threads else f"{snap.cpu_cores} cores"
     lines.append(kv("CPU", f"{snap.cpu_model} {st.dim('(' + cores + ')')}"))
     lines.append("")
@@ -711,6 +830,9 @@ def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
 # -------------------------
 # Terminal / image helpers
 # -------------------------
+# -------------------------
+# Terminal / image helpers
+# -------------------------
 
 DEFAULT_IMAGE = "/home/spartan/Descargas/fflive.jpeg"
 
@@ -736,114 +858,7 @@ def cell_pixel_size() -> Tuple[int, int]:
     rows, cols, xpix, ypix = get_term_size()
     if cols > 0 and rows > 0 and xpix > 0 and ypix > 0:
         return max(1, xpix // cols), max(1, ypix // rows)
-    # fallback guesses
     return 10, 20
-
-
-def _sixel_encode_rgba(pixels: bytes, width: int, height: int) -> bytes:
-    # Encode RGBA pixels as sixel (6x6x6 color cube).
-    def q(v): return min(5, v * 6 // 256)
-    def to_idx(r, g, b): return q(r) * 36 + q(g) * 6 + q(b)
-    def pal_rgb(idx):
-        rq = idx // 36
-        gq = (idx % 36) // 6
-        bq = idx % 6
-        return int(rq * 100 / 5), int(gq * 100 / 5), int(bq * 100 / 5)
-
-    n = width * height
-    idxs = [0] * n
-    used = set()
-    for y in range(height):
-        row_off = y * width
-        for x in range(width):
-            off = (row_off + x) * 4
-            r, g, b, a = pixels[off:off + 4]
-            if a < 32:
-                r, g, b = 0, 0, 0
-            i = to_idx(r, g, b)
-            idxs[row_off + x] = i
-            used.add(i)
-
-    out: List[str] = []
-    out.append('\x1bPq')
-    out.append(f'"1;1;{width};{height}')
-    for i in sorted(used):
-        rr, gg, bb = pal_rgb(i)
-        out.append(f'#{i};2;{rr};{gg};{bb}')
-
-    for band_y in range(0, height, 6):
-        if band_y > 0:
-            out.append('-')
-        first = True
-        band_colors = set()
-        for dy in range(6):
-            y = band_y + dy
-            if y >= height:
-                break
-            row_off = y * width
-            for x in range(width):
-                band_colors.add(idxs[row_off + x])
-        for color in sorted(band_colors):
-            bits = bytearray(width)
-            any_set = False
-            for dy in range(6):
-                y = band_y + dy
-                if y >= height:
-                    break
-                mask = 1 << dy
-                row_off = y * width
-                for x in range(width):
-                    if idxs[row_off + x] == color:
-                        bits[x] |= mask
-                        any_set = True
-            if not any_set:
-                continue
-            if not first:
-                out.append('$')
-            out.append(f'#{color}')
-            i = 0
-            while i < width:
-                v = bits[i]
-                j = i + 1
-                while j < width and bits[j] == v and (j - i) < 255:
-                    j += 1
-                count = j - i
-                ch = chr(63 + v)
-                if count > 3:
-                    out.append(f'!{count}{ch}')
-                elif count == 3:
-                    out.append(ch * 3)
-                elif count == 2:
-                    out.append(ch * 2)
-                else:
-                    out.append(ch)
-                i = j
-            first = False
-    out.append('\x1b\\')
-    return ''.join(out).encode('ascii', errors='ignore')
-
-
-def render_sixel(path: str, pixel_width: int, pixel_height: int) -> Optional[bytes]:
-    # Render image as sixel bytes using ffmpeg + built-in encoder.
-    if not path or not os.path.exists(path):
-        return None
-    # decode & scale with ffmpeg to raw RGBA
-    cmd = [
-        'ffmpeg', '-v', 'error', '-i', path,
-        '-vf', f'scale={pixel_width}:{pixel_height}:flags=lanczos',
-        '-frames:v', '1',
-        '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'
-    ]
-    try:
-        r = subprocess.run(cmd, capture_output=True, timeout=10)
-        if r.returncode != 0 or not r.stdout:
-            return None
-        expected = pixel_width * pixel_height * 4
-        if len(r.stdout) < expected:
-            return None
-        return _sixel_encode_rgba(r.stdout[:expected], pixel_width, pixel_height)
-    except Exception:
-        return None
 
 
 def sixel_cell_span(pixel_width: int, pixel_height: int) -> Tuple[int, int]:
@@ -865,16 +880,16 @@ def image_aspect(path: str) -> Optional[float]:
                 if data[i] != 0xff:
                     i += 1
                     continue
-                marker = data[i+1]
+                marker = data[i + 1]
                 if marker in (0xc0, 0xc1, 0xc2):
-                    h = struct.unpack('>H', data[i+5:i+7])[0]
-                    w = struct.unpack('>H', data[i+7:i+9])[0]
+                    h = struct.unpack('>H', data[i + 5:i + 7])[0]
+                    w = struct.unpack('>H', data[i + 7:i + 9])[0]
                     if h > 0:
                         return w / h
                 if marker == 0xd8 or marker == 0xd9 or (0xd0 <= marker <= 0xd7):
                     i += 2
                     continue
-                seglen = struct.unpack('>H', data[i+2:i+4])[0]
+                seglen = struct.unpack('>H', data[i + 2:i + 4])[0]
                 i += 2 + seglen
         # PNG
         if data[:8] == b'\x89PNG\r\n\x1a\n' and data[12:16] == b'IHDR':
@@ -895,6 +910,8 @@ def strip_ansi(s: str) -> str:
 
 def visible_len(s: str) -> int:
     return len(strip_ansi(s))
+
+
 def compose_frame(info_lines: List[str], st: Style) -> List[str]:
     return list(info_lines)
 
@@ -908,6 +925,46 @@ def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str
 # -------------------------
 
 
+
+def render_halfblock(path: str, cols: int, rows: int) -> Optional[List[str]]:
+    # Render image as ANSI half-block lines with truecolor. Stable for side-by-side updates.
+    if not path or not os.path.exists(path):
+        return None
+    pw = max(2, cols)
+    ph = max(2, rows * 2)  # 2 pixel rows per terminal row
+    cmd = [
+        'ffmpeg', '-v', 'error', '-i', path,
+        '-vf', f'scale={pw}:{ph}:flags=lanczos',
+        '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=10)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        px = r.stdout
+        expected = pw * ph * 3
+        if len(px) < expected:
+            return None
+        lines: List[str] = []
+        for y in range(0, ph, 2):
+            parts: List[str] = []
+            for x in range(pw):
+                top = (y * pw + x) * 3
+                bot_y = y + 1
+                if bot_y < ph:
+                    bot = (bot_y * pw + x) * 3
+                    tr, tg, tb = px[top], px[top+1], px[top+2]
+                    br, bg, bb = px[bot], px[bot+1], px[bot+2]
+                else:
+                    tr, tg, tb = px[top], px[top+1], px[top+2]
+                    br, bg, bb = 0, 0, 0
+                parts.append(f"\033[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m\u2580")
+            parts.append("\033[0m")
+            lines.append(''.join(parts))
+        return lines
+    except Exception:
+        return None
 def _supports_color() -> bool:
     if os.environ.get("NO_COLOR"):
         return False
@@ -957,32 +1014,26 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
     fd = sys.stdin.fileno()
     old_term = _enter_cbreak(fd)
 
-    rows, cols, xpix, ypix = get_term_size()
-    cw, ch = cell_pixel_size()
+    rows, cols, _xpix, _ypix = get_term_size()
 
-    # Decide image size (pixels). Fit to left side.
-    # Leave room for info panel (~70 cols) and a gap
-    max_img_cols = max(20, min(42, cols - 72))
-    max_img_pixel_w = max_img_cols * cw
-    # Height: fit most of the terminal
-    max_img_pixel_h = max(200, (rows - 2) * ch)
+    # Decide image size in terminal cells (half-block: 2 vertical pixels per row)
+    max_img_cols = max(18, min(38, cols - 74))
+    aspect = image_aspect(image_path) or (700 / 1358)  # width/height
+    img_cols_target = max_img_cols
+    img_rows_target = max(10, int((img_cols_target / aspect) / 2))
+    max_rows_avail = max(10, rows - 2)
+    if img_rows_target > max_rows_avail:
+        img_rows_target = max_rows_avail
+        img_cols_target = max(10, int(img_rows_target * 2 * aspect))
 
-    # Respect image aspect
-    aspect = image_aspect(image_path) or (700 / 1358)
-
-    # compute target pixel size preserving aspect
-    img_pw = max_img_pixel_w
-    img_ph = int(img_pw / aspect)
-    if img_ph > max_img_pixel_h:
-        img_ph = max_img_pixel_h
-        img_pw = int(img_ph * aspect)
-    # make width multiple-ish of cell width for cleaner layout
-    img_pw = max(cw * 10, img_pw)
-    img_ph = max(ch * 10, img_ph)
-
-    sixel_data = render_sixel(image_path, img_pw, img_ph) if image_path else None
-    img_cols_span, img_rows_span = sixel_cell_span(img_pw, img_ph) if sixel_data else (0, 0)
-    info_col = (img_cols_span + 3) if sixel_data else 2  # 1-based
+    image_lines = render_halfblock(image_path, img_cols_target, img_rows_target) if image_path else None
+    if image_lines:
+        img_cols_span = img_cols_target
+        img_rows_span = len(image_lines)
+    else:
+        img_cols_span = 0
+        img_rows_span = 0
+    info_col = (img_cols_span + 4) if image_lines else 2  # 1-based
 
     stop = {"flag": False}
 
@@ -1007,28 +1058,18 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
             prev_stat = cur_stat
             info = build_info_lines(snap, st)
 
-            out: List[str] = []
-            out.append("\033[?2026h")  # sync start
-
             if first:
-                # draw image once
-                if sixel_data:
-                    out.append("\033[1;1H")
-                    # sixel data is bytes-like in bytes, but we write as latin-1 passthrough
-                    # write buffered text first
-                    sys.stdout.write("".join(out))
-                    sys.stdout.flush()
-                    sys.stdout.buffer.write(sixel_data)
-                    sys.stdout.buffer.flush()
-                    out = ["\033[?2026h"]
-
-                # draw full info panel once
+                # Draw image once (half-block ANSI), then full panel
+                out: List[str] = []
+                out.append("\033[?2026h")
+                if image_lines:
+                    for i, img_line in enumerate(image_lines):
+                        out.append(f"\033[{i+1};1H")
+                        out.append(img_line)
                 for i, line in enumerate(info):
                     row = i + 1
-                    out.append(f"\033[{row};{info_col}H")
-                    out.append("\033[K")
+                    out.append(f"\033[{row};{info_col}H\033[K")
                     out.append(line)
-                # clear rows below if any
                 total_rows = max(len(info), img_rows_span)
                 for i in range(len(info), total_rows):
                     out.append(f"\033[{i+1};{info_col}H\033[K")
@@ -1039,31 +1080,26 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
                 first = False
                 prev_info = list(info)
             else:
-                # update only changed info lines (values/graphs)
-                changed = False
+                # Update only changed info lines (values/graphs only) - never touch image
+                out: List[str] = []
                 for i, line in enumerate(info):
-                    old = prev_info[i] if i < len(prev_info) else None
-                    if line == old:
+                    old_line = prev_info[i] if i < len(prev_info) else None
+                    if line == old_line:
                         continue
                     row = i + 1
-                    out.append(f"\033[{row};{info_col}H")
-                    out.append("\033[K")
+                    out.append(f"\033[{row};{info_col}H\033[K")
                     out.append(line)
-                    changed = True
                 # if new lines appeared
                 for i in range(len(prev_info), len(info)):
                     row = i + 1
                     out.append(f"\033[{row};{info_col}H\033[K")
                     out.append(info[i])
-                    changed = True
-                if changed:
+                if out:
+                    out.insert(0, "\033[?2026h")
                     out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
                     out.append("\033[?2026l")
                     sys.stdout.write("".join(out))
                     sys.stdout.flush()
-                else:
-                    # nothing changed
-                    pass
                 prev_info = list(info)
 
             # wait interval, read keypress for 'q'
