@@ -1178,7 +1178,7 @@ def _icon_label(st: Style, icon: str, label: str, width: int = 14) -> str:
     return st.key(padded)
 
 
-def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
+def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False) -> List[str]:
     lines: List[str] = []
 
     # Title
@@ -1273,13 +1273,9 @@ def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
     if snap.locale:
         lines.append(kv("", "Idioma", snap.locale))
 
-    lines.append("")
-    # Color dots like fastfetch "colors" module (circle)
-    dots = []
-    colors = ["#3b4261", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5"]
-    for c in colors:
-        dots.append(st._fg(c, "●"))
-    lines.append(" ".join(dots))
+    if show_exit_hint:
+        lines.append("")
+        lines.append(st.muted("Presiona ESC para salir"))
 
     return lines
 # -------------------------
@@ -1550,6 +1546,121 @@ def visible_len(s: str) -> int:
     return len(strip_ansi(s))
 
 
+def wrap_ansi(s: str, max_w: int) -> list[str]:
+    """Wrap string to max visible width, preserving ANSI escape codes.
+
+    Hard-wraps at character boundaries (no word-wrap) to guarantee no overflow.
+    Carries active SGR state across continuation chunks.
+    """
+    if max_w <= 0:
+        return [s]
+    if visible_len(s) <= max_w:
+        return [s]
+
+    out: list[str] = []
+    cur: list[str] = []
+    vis = 0
+    active_sgr = ""
+    i = 0
+    while i < len(s):
+        if s[i] == "\x1b" and i + 1 < len(s) and s[i + 1] == "[":
+            j = i + 2
+            while j < len(s) and not s[j].isalpha():
+                j += 1
+            if j < len(s):
+                j += 1
+            code = s[i:j]
+            cur.append(code)
+            if code.endswith("m"):
+                active_sgr = "" if code == "\033[0m" else code
+            i = j
+            continue
+
+        if vis >= max_w:
+            if active_sgr:
+                cur.append("\033[0m")
+            out.append("".join(cur))
+            cur = []
+            if active_sgr:
+                cur.append(active_sgr)
+            vis = 0
+            continue
+
+        cur.append(s[i])
+        vis += 1
+        i += 1
+
+    if cur:
+        out.append("".join(cur))
+    return out or [""]
+
+
+def fit_info_lines(lines: List[str], max_width: int) -> List[str]:
+    """Wrap info lines so no line exceeds max visible width.
+
+    Continuation lines are indented to align under the value column when a
+    '>' separator is present.
+    """
+    if max_width <= 4:
+        return list(lines)
+    out: List[str] = []
+    for line in lines:
+        if visible_len(line) <= max_width:
+            out.append(line)
+            continue
+        plain = strip_ansi(line)
+        sep_idx = plain.find("›")
+        cont_indent = (sep_idx + 2) if sep_idx >= 0 else 0
+        cont_indent = min(cont_indent, max(0, max_width - 4))
+        first_width = max_width
+        rest_width = max(4, max_width - cont_indent)
+        out.extend(_wrap_ansi_with_continuation(line, first_width, rest_width, cont_indent))
+    return out
+
+
+def _wrap_ansi_with_continuation(s: str, first_width: int, rest_width: int, indent: int) -> List[str]:
+    """Wrap ANSI string: first line gets first_width, rest get rest_width with indent spaces."""
+    out: List[str] = []
+    cur: list[str] = []
+    vis = 0
+    active_sgr = ""
+    limit = first_width
+    i = 0
+    while i < len(s):
+        if s[i] == "\x1b" and i + 1 < len(s) and s[i + 1] == "[":
+            j = i + 2
+            while j < len(s) and not s[j].isalpha():
+                j += 1
+            if j < len(s):
+                j += 1
+            code = s[i:j]
+            cur.append(code)
+            if code.endswith("m"):
+                active_sgr = "" if code == "\033[0m" else code
+            i = j
+            continue
+
+        if vis >= limit:
+            if active_sgr:
+                cur.append("\033[0m")
+            out.append("".join(cur))
+            cur = []
+            if indent > 0:
+                cur.append(" " * indent)
+            if active_sgr:
+                cur.append(active_sgr)
+            vis = 0
+            limit = rest_width
+            continue
+
+        cur.append(s[i])
+        vis += 1
+        i += 1
+
+    if cur:
+        out.append("".join(cur))
+    return out or [""]
+
 def compose_frame(info_lines: List[str], st: Style) -> List[str]:
     return list(info_lines)
 
@@ -1672,12 +1783,29 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
     img_cols_span = 0
     img_rows_span = 0
     info_col = 2
+    last_rows, last_cols = 0, 0
 
     try:
         while not stop["flag"]:
+            rows_now, cols_now, _, _ = get_term_size()
+            if last_rows and (rows_now, cols_now) != (last_rows, last_cols):
+                # Responsive redraw on terminal resize
+                first = True
+                prev_info = []
+                img_cols_span = 0
+                img_rows_span = 0
+                info_col = 2
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+            last_rows, last_cols = rows_now, cols_now
+
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
-            info = build_info_lines(snap, st)
+            info = build_info_lines(snap, st, show_exit_hint=True)
+            # Pre-wrap with a conservative width; refined after layout is known.
+            if not first:
+                available = max(10, cols_now - info_col - 1)
+                info = fit_info_lines(info, available)
 
             if first:
                 # Size image to match the full info height
@@ -1690,7 +1818,9 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     img_rows_target = min(img_rows_target, max_rows_avail)
                     # compute cols from aspect using cell ratio
                     img_cols_target = max(10, int(img_rows_target * aspect * (ch / max(1, cw))))
-                    max_img_cols = max(10, cols_now - 60)
+                    # Responsive: reserve enough width for info so it doesn't get cut.
+                    min_info_width = 56 if cols_now >= 110 else (48 if cols_now >= 90 else (38 if cols_now >= 70 else 30))
+                    max_img_cols = max(8, cols_now - min_info_width - 4)
                     if img_cols_target > max_img_cols:
                         img_cols_target = max_img_cols
                         img_rows_target = max(6, int(img_cols_target / max(0.01, aspect) * (cw / max(1, ch))))
@@ -1741,6 +1871,11 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                         # halfblock fallback or explicit halfblock
                         half = _try_halfblock() if proto in ("auto", "halfblock") else None
                         if half:
+                            img_cols_span = img_cols_target
+                            img_rows_span = len(half)
+                            info_col = img_cols_target + 4
+                            available = max(10, cols_now - info_col - 1)
+                            info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
                             out: List[str] = []
                             out.append("\033[?2026h")
                             for i, img_line in enumerate(half):
@@ -1748,14 +1883,16 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                                 out.append(img_line)
                             for i, line in enumerate(info):
                                 row = i + 1
-                                out.append(f"\033[{row};{img_cols_target + 4}H\033[K")
+                                out.append(f"\033[{row};{info_col}H\033[K")
                                 out.append(line)
+                            # clear stale rows below if previous frame was taller
+                            total_rows = max(len(info), img_rows_span)
+                            for i in range(len(info), total_rows):
+                                out.append(f"\033[{i+1};{info_col}H\033[K")
+                            out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
                             out.append("\033[?2026l")
                             sys.stdout.write("".join(out))
                             sys.stdout.flush()
-                            img_cols_span = img_cols_target
-                            img_rows_span = len(half)
-                            info_col = img_cols_target + 4
                             first = False
                             prev_info = list(info)
                             image_payload = None
@@ -1765,6 +1902,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                             info_col = 2
 
                     if first and image_payload:
+                        available = max(10, cols_now - info_col - 1)
+                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
                         out: List[str] = []
                         out.append("\033[?2026h")
                         out.append("\033[1;1H")
@@ -1792,6 +1931,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                         prev_info = list(info)
                     elif first and not image_payload:
                         # no image, just draw info
+                        available = max(10, cols_now - info_col - 1)
+                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
                         out: List[str] = []
                         out.append("\033[?2026h")
                         for i, line in enumerate(info):
@@ -1805,6 +1946,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                         prev_info = list(info)
                 else:
                     # no image path
+                    available = max(10, cols_now - info_col - 1)
+                    info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True), available)
                     out: List[str] = []
                     out.append("\033[?2026h")
                     for i, line in enumerate(info):
@@ -1819,18 +1962,15 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
             else:
                 # Update only changed info lines (values/graphs only) - never touch image
                 out: List[str] = []
-                for i, line in enumerate(info):
+                max_lines = max(len(info), len(prev_info))
+                for i in range(max_lines):
+                    new_line = info[i] if i < len(info) else ""
                     old_line = prev_info[i] if i < len(prev_info) else None
-                    if line == old_line:
+                    if new_line == old_line:
                         continue
                     row = i + 1
                     out.append(f"\033[{row};{info_col}H\033[K")
-                    out.append(line)
-                # if new lines appeared
-                for i in range(len(prev_info), len(info)):
-                    row = i + 1
-                    out.append(f"\033[{row};{info_col}H\033[K")
-                    out.append(info[i])
+                    out.append(new_line)
                 if out:
                     out.insert(0, "\033[?2026h")
                     out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")

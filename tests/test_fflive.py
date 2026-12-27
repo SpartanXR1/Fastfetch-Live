@@ -116,3 +116,37 @@ def test_render_snapshot_lines_returns_list():
     assert "Recursos" in joined
     assert "━" in joined or "─" in joined
     assert "u@h" in joined
+
+
+def test_wrap_ansi_no_ansi():
+    lines = fflive.wrap_ansi("abcdefghij", 4)
+    assert lines == ["abcd", "efgh", "ij"]
+
+
+def test_wrap_ansi_keeps_all_text():
+    s = "A" * 20
+    lines = fflive.wrap_ansi(s, 6)
+    assert "".join(fflive.strip_ansi(x) for x in lines) == s
+    assert len(lines) == 4
+
+
+def test_wrap_ansi_with_ansi():
+    s = "\033[31mhello world\033[0m"
+    lines = fflive.wrap_ansi(s, 5)
+    assert "".join(fflive.strip_ansi(x) for x in lines) == "hello world"
+    assert len(lines) == 3
+
+
+def test_wrap_ansi_short_unchanged():
+    s = "hi"
+    assert fflive.wrap_ansi(s, 10) == ["hi"]
+
+
+def test_fit_info_lines_wraps_long_line():
+    lines = ["short", "A" * 30, "ok"]
+    out = fflive.fit_info_lines(lines, max_width=10)
+    assert out[0] == "short"
+    assert out[-1] == "ok"
+    # long line was wrapped, no info lost
+    assert "".join(fflive.strip_ansi(x) for x in out[1:-1]) == "A" * 30
+    assert all(fflive.visible_len(x) <= 10 for x in out)

@@ -1,4 +1,4 @@
-app-id: io.github.spartanxr1.FFLive
+app-id: org.fastfetchlive.fflive
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
