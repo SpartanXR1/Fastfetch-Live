@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.8"
+__version__ = "0.0.9"
 
 import argparse
 import fcntl
@@ -1808,14 +1808,14 @@ def fit_info_lines(lines: List[str], max_width: int) -> List[str]:
         plain = strip_ansi(line)
         sep_idx = plain.find("›")
         if sep_idx >= 0:
+            # align continuation under the value column (after "› ")
             cont_indent = visible_len(plain[: sep_idx + 2])
         else:
             cont_indent = 2
         cont_indent = min(cont_indent, max(0, max_width - 8))
         rest_width = max(8, max_width - cont_indent)
-        # En anchos chicos o cuando el indent deja poco espacio, usar indent pequeño
-        # para que el texto no se vea corrido/empujado.
-        if max_width < 72 or (rest_width < 18 and max_width >= 18):
+        # Only fall back when indent would leave unusable space
+        if rest_width < 12 and max_width >= 14:
             cont_indent = 2
             rest_width = max(8, max_width - cont_indent)
         first_width = max_width
