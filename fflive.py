@@ -7,6 +7,8 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
+__version__ = "0.0.1"
+
 import argparse
 import fcntl
 import os
@@ -2206,6 +2208,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="fflive",
         description="Live system monitor (CPU freq, RAM, VRAM, disk) with image.",
     )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("-i", "--interval", type=float, default=1.0,
                    help="Refresh interval in seconds (default: 1.0)")
     p.add_argument("--once", action="store_true",
