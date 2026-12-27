@@ -114,6 +114,14 @@ Versión actual: `0.0.7`.
 
 Los empaquetados Flatpak se versionan (ej. `fastfetchlive-0.0.7.flatpak`) y también se actualiza `flatpak/fastfetchlive_oficial.flatpak`.
 
+Publicar release en GitHub (solo asset versionado, no `fastfetchlive_oficial.flatpak`):
+
+```bash
+./flatpak/publish-release.sh 0.0.7 "Notas de cambios..."
+# o
+./flatpak/publish-release.sh 0.0.7 --notes-file /tmp/notas.md
+```
+
 ## Notas
 
 - En Flatpak se usan wrappers para `ffmpeg` y `lspci` con `flatpak-spawn --host`.

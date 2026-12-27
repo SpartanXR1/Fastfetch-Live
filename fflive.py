@@ -328,27 +328,50 @@ class GpuInfo:
     temp_c: Optional[float] = None
 
 
+_gpu_static_cache: Dict[str, object] = {}
+
+
 def read_gpu_info() -> GpuInfo:
     info = GpuInfo()
-    # Name from lspci
-    name = _read_lspci_gpu_name()
-    if name:
-        info.name = name
+    if not _gpu_static_cache:
+        name = _read_lspci_gpu_name()
+        card = _find_drm_card()
+        driver = ""
+        mem_bytes = None
+        mem_label = "Compartida con RAM"
+        if card:
+            drv = Path(card) / "device" / "driver"
+            if drv.exists():
+                try:
+                    driver = drv.resolve().name
+                except Exception:
+                    driver = ""
+            mem_total = _read_int(os.path.join(card, "device", "mem_info_vram_total"))
+            if mem_total:
+                mem_bytes = mem_total
+                mem_label = "VRAM"
+            else:
+                mem = _read_lspci_vram_aperture()
+                if mem:
+                    mem_bytes = mem
+                    mem_label = "Apertura GPU (compartida)"
+        _gpu_static_cache.update({
+            "name": name or "",
+            "card": card or "",
+            "driver": driver,
+            "mem_bytes": mem_bytes,
+            "mem_label": mem_label,
+        })
 
-    # Find drm card
-    card = _find_drm_card()
+    info.name = str(_gpu_static_cache.get("name") or "")
+    card = str(_gpu_static_cache.get("card") or "")
+    info.driver = str(_gpu_static_cache.get("driver") or "")
+    info.mem_bytes = _gpu_static_cache.get("mem_bytes")  # type: ignore[assignment]
+    info.mem_label = str(_gpu_static_cache.get("mem_label") or "Compartida con RAM")
     if not card:
         return info
 
-    # driver
-    drv = Path(card) / "device" / "driver"
-    if drv.exists():
-        try:
-            info.driver = drv.resolve().name
-        except Exception:
-            pass
-
-    # Intel i915 freq
+    # Dynamic: freq
     for fname, attr in [("gt_act_freq_mhz", "freq_mhz"), ("gt_cur_freq_mhz", "freq_mhz")]:
         v = _read_int(os.path.join(card, fname))
         if v is not None:
@@ -363,25 +386,7 @@ def read_gpu_info() -> GpuInfo:
         if v is not None and getattr(info, attr) is None:
             setattr(info, attr, v)
 
-    # AMD gpu_busy_percent / vram info
-    busy = _read_int(os.path.join(card, "device", "gpu_busy_percent"))
-    # (not used now, but could be)
-
-    # Memory: discrete VRAM (amdgpu/nouveau) or intel aperture
-    mem_total = _read_int(os.path.join(card, "device", "mem_info_vram_total"))
-    if mem_total:
-        info.mem_bytes = mem_total
-        info.mem_label = "VRAM"
-    else:
-        # Intel integrated: try to read prefetchable BAR size from lspci
-        mem = _read_lspci_vram_aperture()
-        if mem:
-            info.mem_bytes = mem
-            info.mem_label = "Apertura GPU (compartida)"
-        else:
-            info.mem_label = "Compartida con RAM"
-
-    # Temperature (hwmon under device)
+    # Dynamic: temperature
     try:
         hwmon_dir = Path(card) / "device" / "hwmon"
         for hw in sorted(hwmon_dir.glob("hwmon*")):
