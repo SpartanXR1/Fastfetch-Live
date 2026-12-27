@@ -64,13 +64,13 @@ Salir del modo vivo: `ESC` o `q`.
 flatpak-builder --force-clean --state-dir=/tmp/opencode/fflive-state \
   --repo=/tmp/opencode/fflive-repo /tmp/opencode/fflive-build flatpak/fastfetchlive.yml
 
-flatpak build-bundle /tmp/opencode/fflive-repo flatpak/fastfetchlive-0.0.7.flatpak org.fastfetchlive.fflive
+flatpak build-bundle /tmp/opencode/fflive-repo flatpak/fastfetchlive-X.Y.Z.flatpak org.fastfetchlive.fflive
 ```
 
 ### Instalar bundle
 
 ```bash
-flatpak install --user -y ./flatpak/fastfetchlive-0.0.7.flatpak
+flatpak install --user -y ./flatpak/fastfetchlive-X.Y.Z.flatpak
 ```
 
 ### Ejecutar
@@ -108,18 +108,16 @@ Desinstalar Flatpak:
 flatpak uninstall --user org.fastfetchlive.fflive
 ```
 
-## Versión
+## Versionado y releases
 
-Versión actual: `0.0.7`.
-
-Los empaquetados Flatpak se versionan (ej. `fastfetchlive-0.0.7.flatpak`) y también se actualiza `flatpak/fastfetchlive_oficial.flatpak`.
+Los empaquetados Flatpak se publican con número de versión (ej. `fastfetchlive-X.Y.Z.flatpak`) y también se actualiza `flatpak/fastfetchlive_oficial.flatpak`.
 
 Publicar release en GitHub (solo asset versionado, no `fastfetchlive_oficial.flatpak`):
 
 ```bash
-./flatpak/publish-release.sh 0.0.7 "Notas de cambios..."
+./flatpak/publish-release.sh X.Y.Z "Notas de cambios..."
 # o
-./flatpak/publish-release.sh 0.0.7 --notes-file /tmp/notas.md
+./flatpak/publish-release.sh X.Y.Z --notes-file /tmp/notas.md
 ```
 
 ## Notas
