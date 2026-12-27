@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.6"
+__version__ = "0.0.7"
 
 import argparse
 import fcntl
@@ -1278,11 +1278,11 @@ def _icon_label(st: Style, icon: str, label: str, width: int = 14) -> str:
 
 def _bar_width_for(available: int) -> int:
     # Thinner bars on narrow/responsive terminals so lines fit without wrapping/scroll.
-    if available >= 78:
-        return 18
-    if available >= 62:
-        return 12
-    if available >= 50:
+    if available >= 90:
+        return 14
+    if available >= 72:
+        return 10
+    if available >= 56:
         return 8
     return 6
 
@@ -1290,6 +1290,7 @@ def _bar_width_for(available: int) -> int:
 def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, bar_width: int = 18) -> List[str]:
     lines: List[str] = []
     bw = max(6, bar_width)
+    lw = 12 if bw <= 10 else 14  # label width (compact on narrow)
 
     # Title
     user = snap.username or "user"
@@ -1301,7 +1302,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
     lines.append(st.sep("─" * sep_len))
 
     def kv(icon: str, label: str, value: str) -> str:
-        return f"{_icon_label(st, icon, label)}{st.sep('  ›  ')}{st.value(value)}"
+        return f"{_icon_label(st, icon, label, width=lw)}{st.sep('  ›  ')}{st.value(value)}"
 
     # System info (matches fastfetch config.jsonc)
     lines.append(kv("", "Sistema", snap.os_name))
@@ -1344,7 +1345,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
     # CPU usage bar
     cpu_p = snap.cpu_usage_total
     cpu_bar_s = _fmt_bar_pct(st, cpu_p, 100.0, width=bw)
-    lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU')}{st.sep('  ›  ')}{cpu_bar_s}")
+    lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU', width=lw)}{st.sep('  ›  ')}{cpu_bar_s}")
 
     # GPU
     g = snap.gpu
@@ -1363,12 +1364,12 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
 
     # RAM
     mu, mt = mem_used(snap.mem)
-    lines.append(f"{_icon_label(st, '', 'RAM')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, mu, mt, width=bw)}")
+    lines.append(f"{_icon_label(st, '', 'RAM', width=lw)}{st.sep('  ›  ')}{_fmt_bar_used_total(st, mu, mt, width=bw)}")
 
     # Swap
     su, stt = swap_used(snap.mem)
     if stt > 0:
-        lines.append(f"{_icon_label(st, '󰓡', 'Swap')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, su, stt, width=bw)}")
+        lines.append(f"{_icon_label(st, '󰓡', 'Swap', width=lw)}{st.sep('  ›  ')}{_fmt_bar_used_total(st, su, stt, width=bw)}")
     else:
         lines.append(kv("󰓡", "Swap", "Disabled"))
 
@@ -1378,7 +1379,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
         bar_s = _fmt_bar_used_total(st, d.used, d.total, width=bw)
         disk_name = os.path.basename(d.source) if d.source else d.mount
         name_s = st.value(disk_name)
-        lines.append(f"{_icon_label(st, '', 'Disco')}{st.sep('  ›  ')}{name_s}{bar_s}")
+        lines.append(f"{_icon_label(st, '', 'Disco', width=lw)}{st.sep('  ›  ')}{name_s}{bar_s}")
 
     # Battery (laptop)
     b = snap.battery
@@ -1407,7 +1408,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
         else:
             bar_s = elapsed + remaining
             pct_s = f"({p:.0f}%)"
-        lines.append(f"{_icon_label(st, '', 'Batería')}{st.sep('  ›  ')} {bar_s}  {st.value(status_s)} {pct_s}")
+        lines.append(f"{_icon_label(st, '', 'Batería', width=lw)}{st.sep('  ›  ')} {bar_s}  {st.value(status_s)} {pct_s}")
 
     # Processes
     if snap.processes is not None:
@@ -1807,8 +1808,9 @@ def fit_info_lines(lines: List[str], max_width: int) -> List[str]:
             cont_indent = 2
         cont_indent = min(cont_indent, max(0, max_width - 8))
         rest_width = max(8, max_width - cont_indent)
-        # If indent leaves too little room, use small indent so text doesn't look "pushed"
-        if rest_width < 16 and max_width >= 18:
+        # En anchos chicos o cuando el indent deja poco espacio, usar indent pequeño
+        # para que el texto no se vea corrido/empujado.
+        if max_width < 72 or (rest_width < 18 and max_width >= 18):
             cont_indent = 2
             rest_width = max(8, max_width - cont_indent)
         first_width = max_width
