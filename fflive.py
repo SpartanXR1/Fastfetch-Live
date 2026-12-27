@@ -767,6 +767,168 @@ def _supports_color() -> bool:
     return sys.stdout.isatty()
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI_RE.sub("", s)
+
+
+def run_live_curses(interval: float, no_color: bool) -> int:
+    # Live mode using curses for flicker-free differential updates.
+    import curses
+
+    def _main(stdscr):
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.timeout(100)  # ms, for responsive quit
+        has_colors = curses.has_colors() and not no_color
+        if has_colors:
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except Exception:
+                bg = curses.COLOR_BLACK
+            # pair ids
+            curses.init_pair(1, curses.COLOR_CYAN, bg)    # logo / labels
+            curses.init_pair(2, curses.COLOR_GREEN, bg)   # ok
+            curses.init_pair(3, curses.COLOR_YELLOW, bg)  # warn
+            curses.init_pair(4, curses.COLOR_RED, bg)     # bad
+            curses.init_pair(5, curses.COLOR_WHITE, bg)   # text
+
+
+        def cpair(pct_val: Optional[float]) -> int:
+            if not has_colors or pct_val is None:
+                return 0
+            if pct_val < 60:
+                return curses.color_pair(2)
+            if pct_val < 85:
+                return curses.color_pair(3)
+            return curses.color_pair(4)
+
+        def safe_add(y: int, x: int, text: str, attr: int = 0):
+            h, w = stdscr.getmaxyx()
+            if y < 0 or y >= h or x < 0 or x >= w:
+                return
+            # clip
+            avail = w - x - 1
+            if avail <= 0:
+                return
+            t = text[:avail]
+            try:
+                stdscr.addnstr(y, x, t, avail, attr)
+            except curses.error:
+                pass
+
+        prev_stat = read_cpu_stat()
+        # initial sample
+        time.sleep(0.2)
+        logo = list(ARCH_LOGO)
+        lw = logo_width()
+        info_col = lw + 2
+
+        # draw logo once
+        stdscr.erase()
+        for i, line in enumerate(logo):
+            safe_add(i, 0, line, curses.color_pair(1) | curses.A_BOLD if has_colors else 0)
+        stdscr.noutrefresh()
+        curses.doupdate()
+
+        last_info_plain: List[str] = []
+        while True:
+            snap, cur_stat = collect_snapshot(prev_stat)
+            prev_stat = cur_stat
+            # build plain info lines (no ANSI) for curses
+            st_plain = Style(enabled=False)
+            info = build_info_lines(snap, st_plain)
+
+            # draw/update only info column
+            max_rows = max(len(logo), len(info))
+            for i in range(max_rows):
+                text = info[i] if i < len(info) else ""
+                old = last_info_plain[i] if i < len(last_info_plain) else None
+                if text == old:
+                    continue
+                # clear info area on this row then draw
+                h, w = stdscr.getmaxyx()
+                avail = max(0, w - info_col - 1)
+                if avail <= 0:
+                    continue
+                safe_add(i, info_col, " " * avail, 0)
+
+                # draw with basic coloring: label in cyan, rest default; bars colored by pct
+                if i < len(info):
+                    # render with simple coloring rules
+                    raw = info[i]
+                    # split "Label: value" on first ': '
+                    known_labels = {"OS","Kernel","Uptime","CPU","Freq","CPU Uso","Load","RAM","Swap","GPU","GPU Freq","VRAM","Disco"}
+                    if ": " in raw:
+                        label, value = raw.split(": ", 1)
+                    else:
+                        label, value = "", raw
+                    if label.strip() in known_labels:
+                        safe_add(i, info_col, label + ":", curses.color_pair(1) | curses.A_BOLD if has_colors else 0)
+                        val_x = info_col + len(label) + 2
+                        # colorize bars/percents heuristically
+                        attr = 0
+                        if label.strip() in ("CPU Uso", "RAM", "Swap", "Disco"):
+                            m = re.search(r"(\d+\.?\d*)%", value)
+                            if m:
+                                attr = cpair(float(m.group(1)))
+                        elif label.strip() == "GPU Freq" and snap.gpu.freq_mhz is not None and snap.gpu.freq_max_mhz:
+                            attr = cpair(pct(snap.gpu.freq_mhz, snap.gpu.freq_max_mhz))
+                        safe_add(i, val_x, value, attr)
+                    else:
+                        # title, separator, footer, per-core detail lines
+                        attr = 0
+                        if i == 0:
+                            attr = curses.color_pair(1) | curses.A_BOLD if has_colors else curses.A_BOLD
+                        elif raw.startswith("-"):
+                            attr = curses.color_pair(1) if has_colors else 0
+                        elif "fflive" in raw:
+                            attr = curses.A_DIM if has_colors else 0
+                        elif re.search(r"\d+:\s*\d+%", raw):
+                            # per-core usage line: color each percentage
+                            # simple: print as-is (plain) to avoid complex parsing
+                            attr = 0
+                        safe_add(i, info_col, raw, attr)
+
+            # clear any leftover rows from previous longer frame
+            for i in range(len(info), len(last_info_plain)):
+                h, w = stdscr.getmaxyx()
+                avail = max(0, w - info_col - 1)
+                if avail > 0:
+                    safe_add(i, info_col, " " * avail, 0)
+
+            stdscr.noutrefresh()
+            curses.doupdate()
+            last_info_plain = info
+
+            # wait for interval, but allow quit with q / Ctrl+C
+            end = time.time() + interval
+            while time.time() < end:
+                try:
+                    ch = stdscr.getch()
+                except KeyboardInterrupt:
+                    return 0
+                if ch in (ord('q'), ord('Q')):
+                    return 0
+                if ch == curses.KEY_RESIZE:
+                    stdscr.erase()
+                    for i, line in enumerate(logo):
+                        safe_add(i, 0, line, curses.color_pair(1) | curses.A_BOLD if has_colors else 0)
+                    last_info_plain = []  # force redraw
+                    break
+                time.sleep(0.05)
+
+    try:
+        curses.wrapper(_main)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def run_live(interval: float, once: bool, no_color: bool) -> int:
     color = _supports_color() and not no_color
     st = Style(enabled=color)
@@ -776,6 +938,17 @@ def run_live(interval: float, once: bool, no_color: bool) -> int:
     # small initial delay to get a meaningful CPU usage delta
     time.sleep(min(0.3, interval) if not once else 0.2)
 
+    # --once: plain output (no curses)
+    if once:
+        snap, _cur = collect_snapshot(prev_stat)
+        print("\n".join(compose_frame(build_info_lines(snap, st), st)))
+        return 0
+
+    # Live TTY: use curses for flicker-free differential updates
+    if sys.stdout.isatty():
+        return run_live_curses(interval=interval, no_color=no_color)
+
+    # Non-TTY live fallback: simple redraw
     stop = {"flag": False}
 
     def _handle(_sig, _frame):
@@ -785,73 +958,24 @@ def run_live(interval: float, once: bool, no_color: bool) -> int:
     old_term = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGINT, _handle)
     signal.signal(signal.SIGTERM, _handle)
-
-    # Enter alternate screen + hide cursor (only for TTY)
-    use_alt = (not once) and sys.stdout.isatty()
-    if use_alt:
-        sys.stdout.write("\033[?1049h\033[?25l")
-        sys.stdout.flush()
-
     try:
         prev_info: List[str] = []
-        first = True
-        lw = logo_width()
-        info_col = lw + 3  # 1-based column where info starts (logo + 2 spaces)
         while not stop["flag"]:
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
             info = build_info_lines(snap, st)
-
-            if once:
-                print("\n".join(compose_frame(info, st)))
-                return 0
-
-            buf: List[str] = []
-            if first or len(info) != len(prev_info):
-                # Full draw only on first frame or layout change
-                full = compose_frame(info, st)
-                buf.append("\033[?2026h")  # synchronized output (if supported)
-                buf.append("\033[H\033[2J")
-                for i, line in enumerate(full):
-                    buf.append(line)
-                    buf.append("\033[K")
-                    if i < len(full) - 1:
-                        buf.append("\n")
-                buf.append(f"\033[{len(full) + 1};1H")
-                buf.append("\033[?2026l")
-                first = False
-            else:
-                # Update only changed info values; logo is never redrawn
-                changes: List[str] = []
-                for i, line in enumerate(info):
-                    if line != prev_info[i]:
-                        changes.append(f"\033[{i + 1};{info_col}H")
-                        changes.append(line)
-                        changes.append("\033[K")
-                if changes:
-                    total_lines = max(len(ARCH_LOGO), len(info))
-                    buf.append("\033[?2026h")
-                    buf.extend(changes)
-                    buf.append(f"\033[{total_lines + 1};1H")  # park cursor below frame
-                    buf.append("\033[?2026l")
-            if buf:
-                sys.stdout.write("".join(buf))
-                sys.stdout.flush()
+            for line in compose_frame(info, st):
+                print(line)
+            print("---")
             prev_info = info
-
-            # sleep in small chunks so Ctrl+C is responsive
             end = time.time() + interval
             while time.time() < end:
                 if stop["flag"]:
                     break
                 time.sleep(min(0.1, end - time.time()))
     finally:
-        if use_alt:
-            sys.stdout.write("\033[?25h\033[?1049l")
-            sys.stdout.flush()
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGTERM, old_term)
-
     return 0
 
 
