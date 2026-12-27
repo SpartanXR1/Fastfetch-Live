@@ -23,17 +23,18 @@ def test_human_bytes_binary():
 
 def test_bar_basic():
     b = fflive.bar(50, 100, width=10)
-    assert "━" in b
-    assert "─" in b
+    assert fflive.strip_ansi(b)
     # 50% of 10 = 5 filled
-    assert b.count("━") == 5
-    assert b.count("─") == 5
+    plain = fflive.strip_ansi(b)
+    assert len(plain) == 10
+    assert plain.count("█") == 5
+    assert plain.count("░") == 5
 
 
 def test_bar_clamps():
-    assert fflive.bar(-5, 100, width=10).count("━") == 0
-    assert fflive.bar(200, 100, width=10).count("─") == 0
-    assert fflive.bar(50, 0, width=10).count("━") == 0
+    assert fflive.strip_ansi(fflive.bar(-5, 100, width=10)).count("█") == 0
+    assert fflive.strip_ansi(fflive.bar(200, 100, width=10)).count("░") == 0
+    assert fflive.strip_ansi(fflive.bar(50, 0, width=10)).count("█") == 0
 
 
 def test_parse_meminfo():
@@ -96,6 +97,7 @@ def test_render_snapshot_lines_returns_list():
         shell="zsh 5.9", term="konsole", wm="niri 26.04 (Wayland)",
         packages="867 (pacman)", local_ip="192.168.0.9/24", locale="es_HN.UTF-8",
         displays=["1920x1080 @ 60 Hz [Built-in]"], cpu_temp=50.0,
+        battery=fflive.BatteryInfo(percent=85, status="Discharging"),
     )
     lines = fflive.render_snapshot_lines(snap, fflive.Style(enabled=False))
     assert isinstance(lines, list)
@@ -114,8 +116,9 @@ def test_render_snapshot_lines_returns_list():
     assert "Red" in joined
     assert "Idioma" in joined
     assert "Recursos" in joined
-    assert "━" in joined or "─" in joined
+    assert "█" in joined or "░" in joined
     assert "u@h" in joined
+    assert "Batería" in joined
 
 
 def test_wrap_ansi_no_ansi():
