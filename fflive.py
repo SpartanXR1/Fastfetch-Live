@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 import argparse
 import fcntl
@@ -1323,10 +1323,10 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
     # Disks (match fastfetch config: show /)
     shown = [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]
     for d in shown:
-        label = f"Disco {d.mount}".rstrip()
         bar_s = _fmt_bar_used_total(st, d.used, d.total, width=bw)
         extra = f" - {d.fstype}" if d.fstype else ""
-        lines.append(f"{_icon_label(st, '', label)}{st.sep('  ›  ')}{bar_s}{st.value(extra)}")
+        mount_s = st.value(d.mount)
+        lines.append(f"{_icon_label(st, '', 'Disco')}{st.sep('  ›  ')}{mount_s}{bar_s}{st.value(extra)}")
 
     # Battery (laptop)
     b = snap.battery
@@ -1726,10 +1726,14 @@ def fit_info_lines(lines: List[str], max_width: int) -> List[str]:
         if sep_idx >= 0:
             cont_indent = visible_len(plain[: sep_idx + 2])
         else:
-            cont_indent = 0
-        cont_indent = min(cont_indent, max(0, max_width - 4))
+            cont_indent = 2
+        cont_indent = min(cont_indent, max(0, max_width - 8))
+        rest_width = max(8, max_width - cont_indent)
+        # If indent leaves too little room, use small indent so text doesn't look "pushed"
+        if rest_width < 16 and max_width >= 18:
+            cont_indent = 2
+            rest_width = max(8, max_width - cont_indent)
         first_width = max_width
-        rest_width = max(4, max_width - cont_indent)
         out.extend(_wrap_ansi_with_continuation(line, first_width, rest_width, cont_indent))
     # Safety: never overflow (prevents image corruption)
     safe: List[str] = []
