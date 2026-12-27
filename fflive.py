@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.5"
+__version__ = "0.0.6"
 
 import argparse
 import fcntl
@@ -1344,15 +1344,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
     # CPU usage bar
     cpu_p = snap.cpu_usage_total
     cpu_bar_s = _fmt_bar_pct(st, cpu_p, 100.0, width=bw)
-    la1, la5, la15 = snap.loadavg
-    if any(v > 0 for v in snap.loadavg):
-        if bw <= 10:
-            load_s = f"  {st.muted('load')} {st.value(f'{la1:.2f}')}"
-        else:
-            load_s = f"  {st.muted('load')} {st.value(f'{la1:.2f} {la5:.2f} {la15:.2f}')}"
-    else:
-        load_s = ""
-    lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU')}{st.sep('  ›  ')}{cpu_bar_s}{load_s}")
+    lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU')}{st.sep('  ›  ')}{cpu_bar_s}")
 
     # GPU
     g = snap.gpu
