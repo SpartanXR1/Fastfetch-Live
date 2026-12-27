@@ -8,12 +8,18 @@ No external dependencies (stdlib only).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import re
 import shutil
+import select
 import signal
+import struct
+import subprocess
 import sys
+import termios
 import time
+import tty
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -566,30 +572,11 @@ def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None
     return snap, cpu_stat
 
 # -------------------------
+# -------------------------
 # Rendering
 # -------------------------
 
-ARCH_LOGO = [
-    "                  -`                    ",
-    "                 .o+`                   ",
-    "                `ooo/                   ",
-    "               `+oooo:                  ",
-    "              `+oooooo:                 ",
-    "              -+oooooo+:                ",
-    "            `/:-:++oooo+:               ",
-    "           `/++++/+++++++:              ",
-    "          `/++++++++++++++:             ",
-    "         `/+++ooooooooooooo/`           ",
-    "        ./ooosssso++osssssso+`          ",
-    "       .oossssso-````/ossssss+`         ",
-    "      -osssssso.      :ssssssso.        ",
-    "     :osssssss/        osssso+++.       ",
-    "    /ossssssss/        +ssssooo/-       ",
-    "  `/ossssso+/:-        -:/+osssso+-     ",
-    " `+sso+:-`                 `.-/+oso:    ",
-    "`++:.                           `-/+/   ",
-    ".`                                 `/   ",
-]
+ARCH_LOGO = []  # kept for compatibility (no longer used)
 
 
 class Style:
@@ -611,6 +598,7 @@ class Style:
     def magenta(self, t: str) -> str: return self._wrap("35", t)
     def bold_cyan(self, t: str) -> str: return self._wrap("1;36", t)
     def bold_white(self, t: str) -> str: return self._wrap("1;37", t)
+    def bold_green(self, t: str) -> str: return self._wrap("1;32", t)
 
 
 def color_for_pct(st: Style, p: float, text: str) -> str:
@@ -621,7 +609,7 @@ def color_for_pct(st: Style, p: float, text: str) -> str:
     return st.red(text)
 
 
-def color_bar(st: Style, used: float, total: float, width: int = 20) -> str:
+def color_bar(st: Style, used: float, total: float, width: int = 22) -> str:
     b = bar(used, total, width=width)
     p = pct(used, total)
     return color_for_pct(st, p, b)
@@ -633,80 +621,76 @@ def fmt_pct(st: Style, used: float, total: float) -> str:
 
 
 def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
-    # Build info lines (label, value) pairs
     lines: List[str] = []
-    title = f"{st.bold_cyan(snap.username + '@' + snap.hostname) if snap.username else st.bold_cyan(snap.hostname)}"
-    lines.append(title)
-    lines.append(st.dim("-" * max(20, len(snap.username) + 1 + len(snap.hostname))))
+    title_user = st.bold_cyan(snap.username) if snap.username else ""
+    title_host = st.bold_cyan(snap.hostname) if snap.hostname else ""
+    if title_user and title_host:
+        lines.append(f"{title_user}{st.dim('@')}{title_host}")
+    else:
+        lines.append(title_host or title_user or st.bold_cyan("fflive"))
+
+    sep = "─" * max(28, len(snap.username) + 1 + len(snap.hostname) + 2)
+    lines.append(st.dim(sep))
 
     def kv(label: str, value: str) -> str:
-        return f"{st.bold_cyan(label + ':')} {value}"
+        return f"{st.bold_cyan(label.ljust(10))} {value}"
 
     lines.append(kv("OS", snap.os_name))
     lines.append(kv("Kernel", snap.kernel))
     lines.append(kv("Uptime", format_uptime(snap.uptime_s)))
-    cores = f"{snap.cpu_cores} cores / {snap.cpu_threads} threads" if snap.cpu_cores != snap.cpu_threads else f"{snap.cpu_cores} cores"
-    lines.append(kv("CPU", f"{snap.cpu_model} ({cores})"))
+    cores = f"{snap.cpu_cores}C/{snap.cpu_threads}T" if snap.cpu_cores != snap.cpu_threads else f"{snap.cpu_cores} cores"
+    lines.append(kv("CPU", f"{snap.cpu_model} {st.dim('(' + cores + ')')}"))
+    lines.append("")
 
-    # CPU frequency
     avg_mhz = avg_freq_mhz(snap.cpu_freqs_khz)
-    freq_str = format_freq_mhz(avg_mhz)
+    freq_str = f"{st.bold_white(format_freq_mhz(avg_mhz))}"
     if snap.cpu_freq_min_mhz and snap.cpu_freq_max_mhz:
         freq_str += st.dim(f"  [{snap.cpu_freq_min_mhz:.0f}-{snap.cpu_freq_max_mhz:.0f} MHz]")
-    # per-core freqs compact
     if snap.cpu_freqs_khz:
         per = " ".join(str(int(k/1000)) for k in snap.cpu_freqs_khz)
-        freq_str += st.dim(f"  ({per} MHz)")
+        freq_str += st.dim(f"  ({per})")
     lines.append(kv("Freq", freq_str))
 
-    # CPU usage
     cpu_p = snap.cpu_usage_total
-    cpu_bar = color_bar(st, cpu_p, 100.0, width=22)
-    lines.append(kv("CPU Uso", f"{cpu_bar} {fmt_pct(st, cpu_p, 100.0)}"))
+    cpu_bar_s = color_bar(st, cpu_p, 100.0, width=24)
+    lines.append(kv("CPU Uso", f"{cpu_bar_s} {fmt_pct(st, cpu_p, 100.0)}"))
     if snap.cpu_usage_per_core:
-        # compact per-core bars
         core_parts = []
         for i, c in enumerate(snap.cpu_usage_per_core):
             core_parts.append(f"{st.dim(str(i))}:{color_for_pct(st, c, f'{c:4.0f}%')}")
-        # wrap cores in chunks of 4
         chunk = 4
         for j in range(0, len(core_parts), chunk):
-            prefix = "        " if j > 0 else ""
+            prefix = " " * 11 if j > 0 else " " * 11
             lines.append(f"{prefix}{'  '.join(core_parts[j:j+chunk])}")
 
     la1, la5, la15 = snap.loadavg
     lines.append(kv("Load", f"{la1:.2f}  {la5:.2f}  {la15:.2f}"))
+    lines.append("")
 
-    # RAM
     mu, mt = mem_used(snap.mem)
-    ram_bar = color_bar(st, mu, mt, width=22)
-    lines.append(kv("RAM", f"{ram_bar} {fmt_pct(st, mu, mt)}  {st.dim(human_bytes(mu) + ' / ' + human_bytes(mt))}"))
+    ram_bar_s = color_bar(st, mu, mt, width=24)
+    lines.append(kv("RAM", f"{ram_bar_s} {fmt_pct(st, mu, mt)}  {st.dim(human_bytes(mu) + ' / ' + human_bytes(mt))}"))
 
-    # Swap
     su, stt = swap_used(snap.mem)
     if stt > 0:
-        swap_bar = color_bar(st, su, stt, width=22)
-        lines.append(kv("Swap", f"{swap_bar} {fmt_pct(st, su, stt)}  {st.dim(human_bytes(su) + ' / ' + human_bytes(stt))}"))
+        swap_bar_s = color_bar(st, su, stt, width=24)
+        lines.append(kv("Swap", f"{swap_bar_s} {fmt_pct(st, su, stt)}  {st.dim(human_bytes(su) + ' / ' + human_bytes(stt))}"))
     else:
         lines.append(kv("Swap", st.dim("no disponible")))
 
-    # GPU
+    lines.append("")
     g = snap.gpu
     lines.append(kv("GPU", g.name))
     if g.freq_mhz is not None:
-        # bar relative to max
         if g.freq_max_mhz and g.freq_max_mhz > 0:
-            gbar = color_bar(st, g.freq_mhz, g.freq_max_mhz, width=22)
-            gf = f"{gbar} {st.bold(str(g.freq_mhz))} MHz" + st.dim(f" / {g.freq_max_mhz} MHz")
+            gbar = color_bar(st, g.freq_mhz, g.freq_max_mhz, width=24)
+            gf = f"{gbar} {st.bold_white(str(g.freq_mhz) + ' MHz')}{st.dim(' / ' + str(g.freq_max_mhz) + ' MHz')}"
         else:
             gf = f"{g.freq_mhz} MHz"
-        if g.freq_min_mhz and g.freq_max_mhz:
-            gf += st.dim(f"  (min {g.freq_min_mhz})")
         lines.append(kv("GPU Freq", gf))
     else:
         lines.append(kv("GPU Freq", st.dim("no disponible")))
 
-    # Video memory
     if g.mem_bytes:
         label = g.mem_label or "VRAM"
         lines.append(kv("VRAM", f"{human_bytes(g.mem_bytes)}  {st.dim('(' + label + ')')}"))
@@ -714,57 +698,192 @@ def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
         label = g.mem_label or "Compartida con RAM"
         lines.append(kv("VRAM", st.dim(label)))
 
-    # Disks
-    for i, d in enumerate(snap.disks):
-        dbar = color_bar(st, d.used, d.total, width=22)
+    lines.append("")
+    for d in snap.disks:
+        dbar = color_bar(st, d.used, d.total, width=24)
         mount = d.mount
         src = f" {st.dim('(' + d.source + ')')}" if d.source else ""
         lines.append(kv("Disco", f"{dbar} {fmt_pct(st, d.used, d.total)}  {st.dim(human_bytes(d.used) + ' / ' + human_bytes(d.total))}  {st.bold_white(mount)}{src}"))
 
-    # Footer
     lines.append("")
-    lines.append(st.dim("fflive  •  Ctrl+C para salir  •  refresco en vivo"))
+    lines.append(st.dim("  q / Ctrl+C para salir  •  fflive"))
     return lines
+# -------------------------
+# Terminal / image helpers
+# -------------------------
+
+DEFAULT_IMAGE = "/home/spartan/Descargas/fflive.jpeg"
 
 
-def logo_width() -> int:
-    return max((len(l) for l in ARCH_LOGO), default=0)
+def get_term_size() -> Tuple[int, int, int, int]:
+    """Return (rows, cols, xpix, ypix). Zeros if unknown."""
+    try:
+        buf = struct.pack('HHHH', 0, 0, 0, 0)
+        res = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, buf)
+        rows, cols, xpix, ypix = struct.unpack('HHHH', res)
+        return rows, cols, xpix, ypix
+    except Exception:
+        pass
+    try:
+        size = shutil.get_terminal_size((120, 40))
+        return size.lines, size.columns, 0, 0
+    except Exception:
+        return 40, 120, 0, 0
 
 
-def compose_frame(info_lines: List[str], st: Style) -> List[str]:
-    """Compose full frame (logo + info). Used for first draw / --once."""
-    logo = list(ARCH_LOGO)
-    lw = logo_width()
-    logo_colored = [st.cyan(l) for l in logo]
+def cell_pixel_size() -> Tuple[int, int]:
+    """Return (cell_w, cell_h) in pixels. Fallback to 10x20."""
+    rows, cols, xpix, ypix = get_term_size()
+    if cols > 0 and rows > 0 and xpix > 0 and ypix > 0:
+        return max(1, xpix // cols), max(1, ypix // rows)
+    # fallback guesses
+    return 10, 20
+
+
+def _sixel_encode_rgba(pixels: bytes, width: int, height: int) -> bytes:
+    # Encode RGBA pixels as sixel (6x6x6 color cube).
+    def q(v): return min(5, v * 6 // 256)
+    def to_idx(r, g, b): return q(r) * 36 + q(g) * 6 + q(b)
+    def pal_rgb(idx):
+        rq = idx // 36
+        gq = (idx % 36) // 6
+        bq = idx % 6
+        return int(rq * 100 / 5), int(gq * 100 / 5), int(bq * 100 / 5)
+
+    n = width * height
+    idxs = [0] * n
+    used = set()
+    for y in range(height):
+        row_off = y * width
+        for x in range(width):
+            off = (row_off + x) * 4
+            r, g, b, a = pixels[off:off + 4]
+            if a < 32:
+                r, g, b = 0, 0, 0
+            i = to_idx(r, g, b)
+            idxs[row_off + x] = i
+            used.add(i)
+
     out: List[str] = []
-    total_lines = max(len(logo_colored), len(info_lines))
-    for i in range(total_lines):
-        left = logo_colored[i] if i < len(logo_colored) else " " * lw
-        right = info_lines[i] if i < len(info_lines) else ""
-        if right:
-            out.append(f"{left}  {right}")
-        else:
-            out.append(left.rstrip())
-    return out
+    out.append('\x1bPq')
+    out.append(f'"1;1;{width};{height}')
+    for i in sorted(used):
+        rr, gg, bb = pal_rgb(i)
+        out.append(f'#{i};2;{rr};{gg};{bb}')
+
+    for band_y in range(0, height, 6):
+        if band_y > 0:
+            out.append('-')
+        first = True
+        band_colors = set()
+        for dy in range(6):
+            y = band_y + dy
+            if y >= height:
+                break
+            row_off = y * width
+            for x in range(width):
+                band_colors.add(idxs[row_off + x])
+        for color in sorted(band_colors):
+            bits = bytearray(width)
+            any_set = False
+            for dy in range(6):
+                y = band_y + dy
+                if y >= height:
+                    break
+                mask = 1 << dy
+                row_off = y * width
+                for x in range(width):
+                    if idxs[row_off + x] == color:
+                        bits[x] |= mask
+                        any_set = True
+            if not any_set:
+                continue
+            if not first:
+                out.append('$')
+            out.append(f'#{color}')
+            i = 0
+            while i < width:
+                v = bits[i]
+                j = i + 1
+                while j < width and bits[j] == v and (j - i) < 255:
+                    j += 1
+                count = j - i
+                ch = chr(63 + v)
+                if count > 3:
+                    out.append(f'!{count}{ch}')
+                elif count == 3:
+                    out.append(ch * 3)
+                elif count == 2:
+                    out.append(ch * 2)
+                else:
+                    out.append(ch)
+                i = j
+            first = False
+    out.append('\x1b\\')
+    return ''.join(out).encode('ascii', errors='ignore')
 
 
-def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str]:
-    return compose_frame(build_info_lines(snap, st), st)
+def render_sixel(path: str, pixel_width: int, pixel_height: int) -> Optional[bytes]:
+    # Render image as sixel bytes using ffmpeg + built-in encoder.
+    if not path or not os.path.exists(path):
+        return None
+    # decode & scale with ffmpeg to raw RGBA
+    cmd = [
+        'ffmpeg', '-v', 'error', '-i', path,
+        '-vf', f'scale={pixel_width}:{pixel_height}:flags=lanczos',
+        '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=10)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        expected = pixel_width * pixel_height * 4
+        if len(r.stdout) < expected:
+            return None
+        return _sixel_encode_rgba(r.stdout[:expected], pixel_width, pixel_height)
+    except Exception:
+        return None
 
 
-def render_snapshot(snap: Snapshot, st: Style, width: int = 0) -> str:
-    return "\n".join(render_snapshot_lines(snap, st, width=width))
+def sixel_cell_span(pixel_width: int, pixel_height: int) -> Tuple[int, int]:
+    cw, ch = cell_pixel_size()
+    cols = max(1, (pixel_width + cw - 1) // cw)
+    rows = max(1, (pixel_height + ch - 1) // ch)
+    return cols, rows
 
-# -------------------------
-# Main
-# -------------------------
 
-def _supports_color() -> bool:
-    if os.environ.get("NO_COLOR"):
-        return False
-    if os.environ.get("TERM") == "dumb":
-        return False
-    return sys.stdout.isatty()
+def image_aspect(path: str) -> Optional[float]:
+    """Try to read JPEG/PNG aspect ratio. Returns width/height or None."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read(65536)
+        # JPEG SOF
+        if data[:2] == b'\xff\xd8':
+            i = 2
+            while i < len(data) - 9:
+                if data[i] != 0xff:
+                    i += 1
+                    continue
+                marker = data[i+1]
+                if marker in (0xc0, 0xc1, 0xc2):
+                    h = struct.unpack('>H', data[i+5:i+7])[0]
+                    w = struct.unpack('>H', data[i+7:i+9])[0]
+                    if h > 0:
+                        return w / h
+                if marker == 0xd8 or marker == 0xd9 or (0xd0 <= marker <= 0xd7):
+                    i += 2
+                    continue
+                seglen = struct.unpack('>H', data[i+2:i+4])[0]
+                i += 2 + seglen
+        # PNG
+        if data[:8] == b'\x89PNG\r\n\x1a\n' and data[12:16] == b'IHDR':
+            w, h = struct.unpack('>II', data[16:24])
+            if h > 0:
+                return w / h
+    except Exception:
+        pass
+    return None
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -774,215 +893,212 @@ def strip_ansi(s: str) -> str:
     return ANSI_RE.sub("", s)
 
 
-def run_live_curses(interval: float, no_color: bool) -> int:
-    # Live mode using curses for flicker-free differential updates.
-    import curses
-
-    def _main(stdscr):
-        curses.curs_set(0)
-        stdscr.nodelay(True)
-        stdscr.timeout(100)  # ms, for responsive quit
-        has_colors = curses.has_colors() and not no_color
-        if has_colors:
-            curses.start_color()
-            try:
-                curses.use_default_colors()
-                bg = -1
-            except Exception:
-                bg = curses.COLOR_BLACK
-            # pair ids
-            curses.init_pair(1, curses.COLOR_CYAN, bg)    # logo / labels
-            curses.init_pair(2, curses.COLOR_GREEN, bg)   # ok
-            curses.init_pair(3, curses.COLOR_YELLOW, bg)  # warn
-            curses.init_pair(4, curses.COLOR_RED, bg)     # bad
-            curses.init_pair(5, curses.COLOR_WHITE, bg)   # text
+def visible_len(s: str) -> int:
+    return len(strip_ansi(s))
+def compose_frame(info_lines: List[str], st: Style) -> List[str]:
+    return list(info_lines)
 
 
-        def cpair(pct_val: Optional[float]) -> int:
-            if not has_colors or pct_val is None:
-                return 0
-            if pct_val < 60:
-                return curses.color_pair(2)
-            if pct_val < 85:
-                return curses.color_pair(3)
-            return curses.color_pair(4)
+def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str]:
+    return build_info_lines(snap, st)
 
-        def safe_add(y: int, x: int, text: str, attr: int = 0):
-            h, w = stdscr.getmaxyx()
-            if y < 0 or y >= h or x < 0 or x >= w:
-                return
-            # clip
-            avail = w - x - 1
-            if avail <= 0:
-                return
-            t = text[:avail]
-            try:
-                stdscr.addnstr(y, x, t, avail, attr)
-            except curses.error:
-                pass
 
-        prev_stat = read_cpu_stat()
-        # initial sample
-        time.sleep(0.2)
-        logo = list(ARCH_LOGO)
-        lw = logo_width()
-        info_col = lw + 2
+# -------------------------
+# Main
+# -------------------------
 
-        # draw logo once
-        stdscr.erase()
-        for i, line in enumerate(logo):
-            safe_add(i, 0, line, curses.color_pair(1) | curses.A_BOLD if has_colors else 0)
-        stdscr.noutrefresh()
-        curses.doupdate()
 
-        last_info_plain: List[str] = []
-        while True:
-            snap, cur_stat = collect_snapshot(prev_stat)
-            prev_stat = cur_stat
-            # build plain info lines (no ANSI) for curses
-            st_plain = Style(enabled=False)
-            info = build_info_lines(snap, st_plain)
+def _supports_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("TERM") == "dumb":
+        return False
+    return sys.stdout.isatty()
 
-            # draw/update only info column
-            max_rows = max(len(logo), len(info))
-            for i in range(max_rows):
-                text = info[i] if i < len(info) else ""
-                old = last_info_plain[i] if i < len(last_info_plain) else None
-                if text == old:
-                    continue
-                # clear info area on this row then draw
-                h, w = stdscr.getmaxyx()
-                avail = max(0, w - info_col - 1)
-                if avail <= 0:
-                    continue
-                safe_add(i, info_col, " " * avail, 0)
 
-                # draw with basic coloring: label in cyan, rest default; bars colored by pct
-                if i < len(info):
-                    # render with simple coloring rules
-                    raw = info[i]
-                    # split "Label: value" on first ': '
-                    known_labels = {"OS","Kernel","Uptime","CPU","Freq","CPU Uso","Load","RAM","Swap","GPU","GPU Freq","VRAM","Disco"}
-                    if ": " in raw:
-                        label, value = raw.split(": ", 1)
-                    else:
-                        label, value = "", raw
-                    if label.strip() in known_labels:
-                        safe_add(i, info_col, label + ":", curses.color_pair(1) | curses.A_BOLD if has_colors else 0)
-                        val_x = info_col + len(label) + 2
-                        # colorize bars/percents heuristically
-                        attr = 0
-                        if label.strip() in ("CPU Uso", "RAM", "Swap", "Disco"):
-                            m = re.search(r"(\d+\.?\d*)%", value)
-                            if m:
-                                attr = cpair(float(m.group(1)))
-                        elif label.strip() == "GPU Freq" and snap.gpu.freq_mhz is not None and snap.gpu.freq_max_mhz:
-                            attr = cpair(pct(snap.gpu.freq_mhz, snap.gpu.freq_max_mhz))
-                        safe_add(i, val_x, value, attr)
-                    else:
-                        # title, separator, footer, per-core detail lines
-                        attr = 0
-                        if i == 0:
-                            attr = curses.color_pair(1) | curses.A_BOLD if has_colors else curses.A_BOLD
-                        elif raw.startswith("-"):
-                            attr = curses.color_pair(1) if has_colors else 0
-                        elif "fflive" in raw:
-                            attr = curses.A_DIM if has_colors else 0
-                        elif re.search(r"\d+:\s*\d+%", raw):
-                            # per-core usage line: color each percentage
-                            # simple: print as-is (plain) to avoid complex parsing
-                            attr = 0
-                        safe_add(i, info_col, raw, attr)
+def _enter_cbreak(fd: int):
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    return old
 
-            # clear any leftover rows from previous longer frame
-            for i in range(len(info), len(last_info_plain)):
-                h, w = stdscr.getmaxyx()
-                avail = max(0, w - info_col - 1)
-                if avail > 0:
-                    safe_add(i, info_col, " " * avail, 0)
 
-            stdscr.noutrefresh()
-            curses.doupdate()
-            last_info_plain = info
-
-            # wait for interval, but allow quit with q / Ctrl+C
-            end = time.time() + interval
-            while time.time() < end:
-                try:
-                    ch = stdscr.getch()
-                except KeyboardInterrupt:
-                    return 0
-                if ch in (ord('q'), ord('Q')):
-                    return 0
-                if ch == curses.KEY_RESIZE:
-                    stdscr.erase()
-                    for i, line in enumerate(logo):
-                        safe_add(i, 0, line, curses.color_pair(1) | curses.A_BOLD if has_colors else 0)
-                    last_info_plain = []  # force redraw
-                    break
-                time.sleep(0.05)
-
+def _restore_term(fd: int, old) -> None:
     try:
-        curses.wrapper(_main)
-    except KeyboardInterrupt:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except Exception:
         pass
-    return 0
 
 
-def run_live(interval: float, once: bool, no_color: bool) -> int:
+def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> int:
     color = _supports_color() and not no_color
     st = Style(enabled=color)
 
     # initial CPU stat sample
     prev_stat = read_cpu_stat()
-    # small initial delay to get a meaningful CPU usage delta
-    time.sleep(min(0.3, interval) if not once else 0.2)
+    time.sleep(0.2 if once else min(0.3, interval))
 
-    # --once: plain output (no curses)
     if once:
         snap, _cur = collect_snapshot(prev_stat)
-        print("\n".join(compose_frame(build_info_lines(snap, st), st)))
+        for line in build_info_lines(snap, st):
+            print(line)
         return 0
 
-    # Live TTY: use curses for flicker-free differential updates
-    if sys.stdout.isatty():
-        return run_live_curses(interval=interval, no_color=no_color)
+    if not sys.stdout.isatty():
+        # non-tty fallback
+        while True:
+            snap, cur_stat = collect_snapshot(prev_stat)
+            prev_stat = cur_stat
+            for line in build_info_lines(snap, st):
+                print(line)
+            print("---")
+            time.sleep(interval)
 
-    # Non-TTY live fallback: simple redraw
+    # Live TTY mode: raw ANSI, image once, update only values
+    fd = sys.stdin.fileno()
+    old_term = _enter_cbreak(fd)
+
+    rows, cols, xpix, ypix = get_term_size()
+    cw, ch = cell_pixel_size()
+
+    # Decide image size (pixels). Fit to left side.
+    # Leave room for info panel (~70 cols) and a gap
+    max_img_cols = max(20, min(42, cols - 72))
+    max_img_pixel_w = max_img_cols * cw
+    # Height: fit most of the terminal
+    max_img_pixel_h = max(200, (rows - 2) * ch)
+
+    # Respect image aspect
+    aspect = image_aspect(image_path) or (700 / 1358)
+
+    # compute target pixel size preserving aspect
+    img_pw = max_img_pixel_w
+    img_ph = int(img_pw / aspect)
+    if img_ph > max_img_pixel_h:
+        img_ph = max_img_pixel_h
+        img_pw = int(img_ph * aspect)
+    # make width multiple-ish of cell width for cleaner layout
+    img_pw = max(cw * 10, img_pw)
+    img_ph = max(ch * 10, img_ph)
+
+    sixel_data = render_sixel(image_path, img_pw, img_ph) if image_path else None
+    img_cols_span, img_rows_span = sixel_cell_span(img_pw, img_ph) if sixel_data else (0, 0)
+    info_col = (img_cols_span + 3) if sixel_data else 2  # 1-based
+
     stop = {"flag": False}
 
     def _handle(_sig, _frame):
         stop["flag"] = True
 
     old_int = signal.getsignal(signal.SIGINT)
-    old_term = signal.getsignal(signal.SIGTERM)
+    old_term_sig = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGINT, _handle)
     signal.signal(signal.SIGTERM, _handle)
+
+    # hide cursor, clear screen
+    sys.stdout.write("\033[?25l\033[2J\033[H")
+    sys.stdout.flush()
+
+    prev_info: List[str] = []
+    first = True
+
     try:
-        prev_info: List[str] = []
         while not stop["flag"]:
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
             info = build_info_lines(snap, st)
-            for line in compose_frame(info, st):
-                print(line)
-            print("---")
-            prev_info = info
+
+            out: List[str] = []
+            out.append("\033[?2026h")  # sync start
+
+            if first:
+                # draw image once
+                if sixel_data:
+                    out.append("\033[1;1H")
+                    # sixel data is bytes-like in bytes, but we write as latin-1 passthrough
+                    # write buffered text first
+                    sys.stdout.write("".join(out))
+                    sys.stdout.flush()
+                    sys.stdout.buffer.write(sixel_data)
+                    sys.stdout.buffer.flush()
+                    out = ["\033[?2026h"]
+
+                # draw full info panel once
+                for i, line in enumerate(info):
+                    row = i + 1
+                    out.append(f"\033[{row};{info_col}H")
+                    out.append("\033[K")
+                    out.append(line)
+                # clear rows below if any
+                total_rows = max(len(info), img_rows_span)
+                for i in range(len(info), total_rows):
+                    out.append(f"\033[{i+1};{info_col}H\033[K")
+                out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
+                out.append("\033[?2026l")
+                sys.stdout.write("".join(out))
+                sys.stdout.flush()
+                first = False
+                prev_info = list(info)
+            else:
+                # update only changed info lines (values/graphs)
+                changed = False
+                for i, line in enumerate(info):
+                    old = prev_info[i] if i < len(prev_info) else None
+                    if line == old:
+                        continue
+                    row = i + 1
+                    out.append(f"\033[{row};{info_col}H")
+                    out.append("\033[K")
+                    out.append(line)
+                    changed = True
+                # if new lines appeared
+                for i in range(len(prev_info), len(info)):
+                    row = i + 1
+                    out.append(f"\033[{row};{info_col}H\033[K")
+                    out.append(info[i])
+                    changed = True
+                if changed:
+                    out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
+                    out.append("\033[?2026l")
+                    sys.stdout.write("".join(out))
+                    sys.stdout.flush()
+                else:
+                    # nothing changed
+                    pass
+                prev_info = list(info)
+
+            # wait interval, read keypress for 'q'
             end = time.time() + interval
             while time.time() < end:
                 if stop["flag"]:
                     break
-                time.sleep(min(0.1, end - time.time()))
+                # non-blocking read
+                r, _, _ = select.select([sys.stdin], [], [], 0.1)
+                if r:
+                    try:
+                        ch = sys.stdin.read(1)
+                    except Exception:
+                        ch = ""
+                    if ch in ("q", "Q", "\x03"):
+                        stop["flag"] = True
+                        break
+                # else timeout loop
     finally:
+        sys.stdout.write("\033[?2026l\033[?25h\033[0m")
+        # move cursor below frame
+        final_row = max(len(prev_info), img_rows_span) + 2
+        sys.stdout.write(f"\033[{final_row};1H\n")
+        sys.stdout.flush()
+        _restore_term(fd, old_term)
         signal.signal(signal.SIGINT, old_int)
-        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGTERM, old_term_sig)
+
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fflive",
-        description="Fastfetch-like live system monitor (CPU freq, RAM, VRAM, disk).",
+        description="Live system monitor (CPU freq, RAM, VRAM, disk) with image.",
     )
     p.add_argument("-i", "--interval", type=float, default=1.0,
                    help="Refresh interval in seconds (default: 1.0)")
@@ -990,6 +1106,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Print one snapshot and exit (no live refresh)")
     p.add_argument("--no-color", action="store_true",
                    help="Disable ANSI colors")
+    p.add_argument("--image", default=DEFAULT_IMAGE,
+                   help=f"Image path (default: {DEFAULT_IMAGE})")
+    p.add_argument("--no-image", action="store_true",
+                   help="Disable image rendering")
     return p
 
 
@@ -998,7 +1118,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     interval = args.interval
     if interval < 0.2:
         interval = 0.2
-    return run_live(interval=interval, once=args.once, no_color=args.no_color)
+    image = "" if args.no_image else args.image
+    return run_live(interval=interval, once=args.once, no_color=args.no_color, image_path=image)
 
 
 if __name__ == "__main__":
