@@ -1,0 +1,36 @@
+app-id: io.github.spartanxr1.FFLive
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: fflive
+finish-args:
+  - --share=ipc
+  - --device=all
+  - --filesystem=host:ro
+  - --filesystem=/sys:ro
+  - --filesystem=/proc:ro
+  - --talk-name=org.freedesktop.Flatpak
+  - --env=TERM=xterm-256color
+modules:
+  - name: fflive
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 fflive.py /app/bin/fflive.py
+      - install -Dm755 fflive /app/bin/fflive
+      - install -Dm755 ffmpeg-host /app/bin/ffmpeg
+      - install -Dm755 lspci-host /app/bin/lspci
+    sources:
+      - type: file
+        path: ../fflive.py
+      - type: script
+        dest-filename: fflive
+        commands:
+          - exec python3 /app/bin/fflive.py "$@"
+      - type: script
+        dest-filename: ffmpeg-host
+        commands:
+          - exec flatpak-spawn --host ffmpeg "$@"
+      - type: script
+        dest-filename: lspci-host
+        commands:
+          - exec flatpak-spawn --host lspci "$@"
