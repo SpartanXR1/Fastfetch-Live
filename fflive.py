@@ -1905,12 +1905,22 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
             # Pre-wrap with a conservative width; refined after layout is known.
             if not first:
                 available = max(10, cols_now - info_col - 2)
+                # Self-heal: if side-by-side is too cramped, fall back to no-image
+                if info_col > 2 and available < 30:
+                    first = True
+                    prev_info = []
+                    img_cols_span = 0
+                    img_rows_span = 0
+                    info_col = 2
+                    sys.stdout.write("\033[2J\033[H\033_Ga=d,d=A\033\\")
+                    sys.stdout.flush()
+                    available = max(10, cols_now - info_col - 2)
                 info = fit_info_lines(info, available)
 
             if first:
                 # Size image to match the full info height
                 # If terminal is too narrow for side-by-side, skip image (responsive)
-                if image_path and cols_now >= 80:
+                if image_path and cols_now >= 96:
                     rows_now, cols_now, _xp, _yp = get_term_size()
                     aspect = image_aspect(image_path) or (700 / 1358)  # width/height
                     cw, ch = cell_pixel_size()
