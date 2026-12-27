@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.9"
+__version__ = "0.0.10"
 
 import argparse
 import fcntl
@@ -1384,7 +1384,7 @@ def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, ba
         bar_s = _fmt_bar_used_total(st, d.used, d.total, width=bw)
         disk_name = os.path.basename(d.source) if d.source else d.mount
         name_s = st.value(disk_name)
-        lines.append(f"{_icon_label(st, '', 'Disco', width=lw)}{st.sep('  ›  ')}{name_s}{bar_s}")
+        lines.append(f"{_icon_label(st, '', 'Disco', width=lw)}{st.sep('  ›  ')}{bar_s} {name_s}")
 
     # Battery (laptop)
     b = snap.battery
