@@ -632,7 +632,7 @@ def fmt_pct(st: Style, used: float, total: float) -> str:
     return color_for_pct(st, p, f"{p:5.1f}%")
 
 
-def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str]:
+def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
     # Build info lines (label, value) pairs
     lines: List[str] = []
     title = f"{st.bold_cyan(snap.username + '@' + snap.hostname) if snap.username else st.bold_cyan(snap.hostname)}"
@@ -694,15 +694,14 @@ def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str
     g = snap.gpu
     lines.append(kv("GPU", g.name))
     if g.freq_mhz is not None:
-        gf = f"{g.freq_mhz} MHz"
-        if g.freq_max_mhz:
-            gf += st.dim(f" / {g.freq_max_mhz} MHz max")
-        if g.freq_min_mhz and g.freq_max_mhz:
-            gf += st.dim(f"  (min {g.freq_min_mhz})")
         # bar relative to max
         if g.freq_max_mhz and g.freq_max_mhz > 0:
             gbar = color_bar(st, g.freq_mhz, g.freq_max_mhz, width=22)
             gf = f"{gbar} {st.bold(str(g.freq_mhz))} MHz" + st.dim(f" / {g.freq_max_mhz} MHz")
+        else:
+            gf = f"{g.freq_mhz} MHz"
+        if g.freq_min_mhz and g.freq_max_mhz:
+            gf += st.dim(f"  (min {g.freq_min_mhz})")
         lines.append(kv("GPU Freq", gf))
     else:
         lines.append(kv("GPU Freq", st.dim("no disponible")))
@@ -725,26 +724,32 @@ def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str
     # Footer
     lines.append("")
     lines.append(st.dim("fflive  •  Ctrl+C para salir  •  refresco en vivo"))
+    return lines
 
-    # Compose with logo
+
+def logo_width() -> int:
+    return max((len(l) for l in ARCH_LOGO), default=0)
+
+
+def compose_frame(info_lines: List[str], st: Style) -> List[str]:
+    """Compose full frame (logo + info). Used for first draw / --once."""
     logo = list(ARCH_LOGO)
-    logo_width = max((len(l) for l in logo), default=0)
-    # color logo
+    lw = logo_width()
     logo_colored = [st.cyan(l) for l in logo]
-
     out: List[str] = []
-    total_lines = max(len(logo_colored), len(lines))
+    total_lines = max(len(logo_colored), len(info_lines))
     for i in range(total_lines):
-        left = logo_colored[i] if i < len(logo_colored) else " " * logo_width
-        # pad left to logo_width (visible chars) - logo uses fixed width so simple
-        if i >= len(logo_colored):
-            left = " " * logo_width
-        right = lines[i] if i < len(lines) else ""
+        left = logo_colored[i] if i < len(logo_colored) else " " * lw
+        right = info_lines[i] if i < len(info_lines) else ""
         if right:
             out.append(f"{left}  {right}")
         else:
             out.append(left.rstrip())
     return out
+
+
+def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str]:
+    return compose_frame(build_info_lines(snap, st), st)
 
 
 def render_snapshot(snap: Snapshot, st: Style, width: int = 0) -> str:
@@ -788,43 +793,51 @@ def run_live(interval: float, once: bool, no_color: bool) -> int:
         sys.stdout.flush()
 
     try:
-        prev_lines: List[str] = []
+        prev_info: List[str] = []
         first = True
+        lw = logo_width()
+        info_col = lw + 3  # 1-based column where info starts (logo + 2 spaces)
         while not stop["flag"]:
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
-            lines = render_snapshot_lines(snap, st)
+            info = build_info_lines(snap, st)
 
             if once:
-                print("\n".join(lines))
+                print("\n".join(compose_frame(info, st)))
                 return 0
 
             buf: List[str] = []
-            if first or len(lines) != len(prev_lines):
+            if first or len(info) != len(prev_info):
                 # Full draw only on first frame or layout change
+                full = compose_frame(info, st)
+                buf.append("\033[?2026h")  # synchronized output (if supported)
                 buf.append("\033[H\033[2J")
-                for i, line in enumerate(lines):
+                for i, line in enumerate(full):
                     buf.append(line)
                     buf.append("\033[K")
-                    if i < len(lines) - 1:
+                    if i < len(full) - 1:
                         buf.append("\n")
+                buf.append(f"\033[{len(full) + 1};1H")
+                buf.append("\033[?2026l")
                 first = False
             else:
-                # Update only changed lines (static logo/labels stay untouched)
-                for i, line in enumerate(lines):
-                    if line != prev_lines[i]:
-                        buf.append(f"\033[{i + 1};1H")
-                        buf.append(line)
-                        buf.append("\033[K")
-                if not buf:
-                    # nothing changed; skip write
-                    pass
+                # Update only changed info values; logo is never redrawn
+                changes: List[str] = []
+                for i, line in enumerate(info):
+                    if line != prev_info[i]:
+                        changes.append(f"\033[{i + 1};{info_col}H")
+                        changes.append(line)
+                        changes.append("\033[K")
+                if changes:
+                    total_lines = max(len(ARCH_LOGO), len(info))
+                    buf.append("\033[?2026h")
+                    buf.extend(changes)
+                    buf.append(f"\033[{total_lines + 1};1H")  # park cursor below frame
+                    buf.append("\033[?2026l")
             if buf:
-                # Park cursor below the frame
-                buf.append(f"\033[{len(lines) + 1};1H")
                 sys.stdout.write("".join(buf))
                 sys.stdout.flush()
-            prev_lines = lines
+            prev_info = info
 
             # sleep in small chunks so Ctrl+C is responsive
             end = time.time() + interval
