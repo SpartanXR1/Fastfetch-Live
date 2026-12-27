@@ -43,6 +43,24 @@ def human_bytes(n: float) -> str:
     return f"{v:.1f} PiB"
 
 
+def human_bytes_si(n: float) -> str:
+    """Human readable SI bytes (matches fastfetch size.binaryPrefix=si)."""
+    if n < 0:
+        n = 0
+    units = ["B", "kB", "MB", "GB", "TB", "PB"]
+    v = float(n)
+    for u in units:
+        if v < 1000 or u == units[-1]:
+            if u == "B":
+                return f"{int(v)} B"
+            if v >= 100:
+                return f"{v:.0f} {u}"
+            return f"{v:.2f} {u}" if v < 10 else f"{v:.1f} {u}"
+        v /= 1000
+    # fallback
+    return f"{v:.1f} PB"
+
+
 def pct(used: float, total: float) -> float:
     if total <= 0:
         return 0.0
@@ -55,7 +73,7 @@ def bar(used: float, total: float, width: int = 20) -> str:
     p = pct(used, total) / 100.0
     filled = int(round(p * width))
     filled = max(0, min(width, filled))
-    return "█" * filled + "░" * (width - filled)
+    return "━" * filled + "─" * (width - filled)
 
 
 def format_freq_mhz(mhz: float) -> str:
@@ -139,7 +157,13 @@ def read_cpu_model() -> str:
     for line in text.splitlines():
         if line.lower().startswith("model name"):
             _, val = line.split(":", 1)
-            return re.sub(r"\s+", " ", val.strip())
+            name = re.sub(r"\s+", " ", val.strip())
+            # Clean like fastfetch: remove trailing "CPU @ X.XXGHz" marketing string
+            name = re.sub(r"\s+CPU\s*@\s*[0-9.]+\s*[GM]Hz\s*$", "", name, flags=re.IGNORECASE)
+            name = re.sub(r"\s+@\s*[0-9.]+\s*[GM]Hz\s*$", "", name, flags=re.IGNORECASE)
+            name = re.sub(r"\((R|TM)\)", lambda m: f"({m.group(1)})", name)  # keep (R)(TM)
+            name = re.sub(r"\s{2,}", " ", name).strip()
+            return name
     # fallback
     return platform_uname().get("processor") or "Unknown CPU"
 
@@ -297,6 +321,7 @@ class GpuInfo:
     freq_min_mhz: Optional[int] = None
     mem_bytes: Optional[int] = None  # preallocated/aperture if known
     mem_label: str = ""
+    temp_c: Optional[float] = None
 
 
 def read_gpu_info() -> GpuInfo:
@@ -351,6 +376,23 @@ def read_gpu_info() -> GpuInfo:
             info.mem_label = "Apertura GPU (compartida)"
         else:
             info.mem_label = "Compartida con RAM"
+
+    # Temperature (hwmon under device)
+    try:
+        hwmon_dir = Path(card) / "device" / "hwmon"
+        for hw in sorted(hwmon_dir.glob("hwmon*")):
+            for t in hw.glob("temp*_input"):
+                val = _read_int(str(t))
+                if val is None:
+                    continue
+                c = val / 1000.0 if val > 200 else float(val)
+                if 0 < c < 150:
+                    info.temp_c = c
+                    break
+            if info.temp_c is not None:
+                break
+    except Exception:
+        pass
     return info
 
 
@@ -386,11 +428,19 @@ def _read_lspci_gpu_name() -> Optional[str]:
                         vendor = m[1]
                         device = m[2]
                         # clean up vendor name a bit
-                        vendor = vendor.replace(" Corporation", "").replace(" Technologies Inc.", "").replace(" [AMD/ATI]", "").replace(" Limited", "")
-                        # strip PCI ids like [8086] or [8086:1616]
-                        vendor = re.sub(r"\s*\[[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4})?\]", "", vendor).strip()
-                        device = re.sub(r"\s*\[[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4})?\]", "", device).strip()
-                        name = f"{vendor} {device}".strip()
+                        vendor_clean = vendor.replace(" Corporation", "").replace(" Technologies Inc.", "").replace(" [AMD/ATI]", "").replace(" Limited", "")
+                        vendor_clean = re.sub(r"\s*\[[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4})?\]", "", vendor_clean).strip()
+                        # Prefer the marketing name inside brackets like [HD Graphics 5500]
+                        bracket = re.search(r"\[([^\]]*(?:Graphics|GeForce|Radeon|UHD|Iris|Arc|Vega|Navi|RTX|GTX|Quadro)[^\]]*)\]", device, re.IGNORECASE)
+                        device_clean = re.sub(r"\s*\[[0-9a-fA-F]{4}(?::[0-9a-fA-F]{4})?\]", "", device).strip()
+                        if bracket:
+                            dev_name = bracket.group(1).strip()
+                            # If vendor is Intel and name doesn't already include it, keep it clean like fastfetch
+                            if "Intel" in vendor:
+                                return dev_name
+                            return f"{vendor_clean} {dev_name}".strip()
+                        name = f"{vendor_clean} {device_clean}".strip()
+                        name = re.sub(r"\s+", " ", name)
                         return name
     except Exception:
         pass
@@ -503,6 +553,8 @@ class Snapshot:
     hostname: str = ""
     username: str = ""
     os_name: str = ""
+    os_arch: str = ""
+    host: str = ""
     kernel: str = ""
     uptime_s: float = 0.0
     shell: str = ""
@@ -518,10 +570,14 @@ class Snapshot:
     cpu_freq_max_mhz: Optional[float] = None
     cpu_usage_total: float = 0.0
     cpu_usage_per_core: List[float] = field(default_factory=list)
+    cpu_temp: Optional[float] = None
     loadavg: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     mem: Dict[str, int] = field(default_factory=dict)
     gpu: GpuInfo = field(default_factory=GpuInfo)
     disks: List[DiskUsage] = field(default_factory=list)
+    displays: List[str] = field(default_factory=list)
+    local_ip: str = ""
+    locale: str = ""
 
 
 def read_os_name() -> str:
@@ -539,6 +595,19 @@ def read_os_name() -> str:
         if name:
             return name
     return platform_uname().get("sysname", "Linux")
+
+
+def read_os_arch() -> str:
+    return platform_uname().get("machine", "")
+
+
+def read_host() -> str:
+    # Match fastfetch: product_name (product_version)
+    name = (_read_text("/sys/devices/virtual/dmi/id/product_name") or "").strip()
+    version = (_read_text("/sys/devices/virtual/dmi/id/product_version") or "").strip()
+    if name and version and version.lower() not in name.lower():
+        return f"{name} ({version})"
+    return name or version or ""
 
 
 def _run_cmd(cmd: List[str], timeout: float = 1.5) -> Optional[str]:
@@ -570,19 +639,57 @@ def read_shell() -> str:
 
 def read_de_wm() -> Tuple[str, str]:
     de = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or ""
-    wm = os.environ.get("XDG_SESSION_TYPE") or ""
-    # Try to get WM name more specifically
-    wm_name = os.environ.get("XDG_SESSION_DESKTOP") or ""
-    if de and wm_name and wm_name.lower() not in de.lower():
-        wm = wm_name
-    elif wm_name:
-        wm = wm_name
+    wm_name = os.environ.get("XDG_SESSION_DESKTOP") or os.environ.get("XDG_CURRENT_DESKTOP") or ""
+    session_type = os.environ.get("XDG_SESSION_TYPE") or ""
+
+    # Try to detect niri/sway/hyprland etc and version
+    wm_pretty = ""
+    # niri
+    niri_ver = _run_cmd_host(["niri", "--version"], timeout=1)
+    if niri_ver:
+        # e.g. "niri 26.04 (09681d4d)" or similar
+        m = re.search(r"niri\s+([0-9][^\s(]*)", niri_ver)
+        ver = m.group(1) if m else ""
+        wm_pretty = f"niri {ver}".strip() if ver else "niri"
+        if session_type:
+            proto = session_type.capitalize() if session_type.lower() in ("wayland", "x11") else session_type
+            wm_pretty = f"{wm_pretty} ({proto})"
+        return de, wm_pretty
+
+    # fallback
+    wm = wm_name or session_type
+    if wm and session_type and session_type.lower() not in wm.lower():
+        wm = f"{wm} ({session_type.capitalize()})"
     return de, wm
 
 
 def read_terminal() -> str:
-    t = os.environ.get("TERM_PROGRAM") or os.environ.get("TERMINAL") or os.environ.get("TERM") or ""
-    return t
+    # Try to detect the actual terminal emulator name
+    term_prog = os.environ.get("TERM_PROGRAM") or ""
+    if term_prog:
+        return term_prog
+    # Walk parent process names as a fallback
+    try:
+        ppid = os.getppid()
+        for _ in range(6):
+            comm = _read_text(f"/proc/{ppid}/comm")
+            if not comm:
+                break
+            comm = comm.strip()
+            if comm and comm not in ("python", "python3", "fflive", "sh", "bash", "zsh", "fish", "sudo"):
+                # common terminal names
+                if any(x in comm.lower() for x in ["konsole", "kitty", "alacritty", "foot", "wezterm", "gnome-terminal", "xfce4-terminal", "tilix", "st", "xterm", "opencode"]):
+                    return comm
+            stat = _read_text(f"/proc/{ppid}/stat") or ""
+            m = re.search(r"\)\s+\S+\s+(\d+)", stat)
+            if not m:
+                break
+            ppid = int(m.group(1))
+            if ppid <= 1:
+                break
+    except Exception:
+        pass
+    return os.environ.get("TERMINAL") or os.environ.get("TERM") or ""
 
 
 _packages_cache: Dict[str, object] = {"value": "", "ts": 0.0}
@@ -591,32 +698,36 @@ _packages_cache: Dict[str, object] = {"value": "", "ts": 0.0}
 def read_packages() -> str:
     parts: List[str] = []
 
-    # pacman (native)
+    # appimages (rough count in common locations)
+    appimages = 0
+    for d in [Path.home() / "Applications", Path.home() / ".local/bin", Path.home() / "Descargas", Path.home() / "Downloads"]:
+        try:
+            if d.is_dir():
+                appimages += sum(1 for p in d.iterdir() if p.is_file() and p.name.lower().endswith(".appimage"))
+        except Exception:
+            pass
+    if appimages:
+        parts.append(f"{appimages} (appimage)")
+
+    # flatpak system/user (count all packages like fastfetch)
+    for kind, flag in [("flatpak-system", "--system"), ("flatpak-user", "--user")]:
+        out = _run_cmd_host(["flatpak", "list", flag, "--columns=application"], timeout=2)
+        if out is not None:
+            n = len([l for l in out.splitlines() if l.strip()])
+            if n > 0:
+                parts.append(f"{n} ({kind})")
+
+    # pacman (native) - fastfetch counts all pacman packages
     out = _run_cmd_host(["pacman", "-Qq"], timeout=2)
     if out is not None:
         n = len([l for l in out.splitlines() if l.strip()])
         if n > 0:
             parts.append(f"{n} (pacman)")
 
-    # AUR/foreign (pacman -Qm)
-    out = _run_cmd_host(["pacman", "-Qm"], timeout=2)
-    if out is not None:
-        n = len([l for l in out.splitlines() if l.strip()])
-        if n > 0:
-            parts.append(f"{n} (aur)")
-
-    # flatpak
-    out = _run_cmd_host(["flatpak", "list", "--app", "--columns=application"], timeout=2)
-    if out is not None:
-        n = len([l for l in out.splitlines() if l.strip()])
-        if n > 0:
-            parts.append(f"{n} (flatpak)")
-
     # snap
     out = _run_cmd_host(["snap", "list"], timeout=2)
     if out is not None:
         lines = [l for l in out.splitlines() if l.strip()]
-        # snap list has header
         n = max(0, len(lines) - 1)
         if n > 0:
             parts.append(f"{n} (snap)")
@@ -635,6 +746,224 @@ def read_packages_cached(ttl: float = 60.0) -> str:
     return val
 
 
+def read_cpu_temp() -> Optional[float]:
+    # Try hwmon coretemp/k10temp/etc
+    base = Path("/sys/class/hwmon")
+    candidates = []
+    try:
+        for hw in base.glob("hwmon*"):
+            name = (_read_text(str(hw / "name")) or "").strip().lower()
+            # prefer coretemp/k10temp/cpu_thermal
+            prio = 1
+            if name in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+                prio = 0
+            for temp in hw.glob("temp*_input"):
+                label = (_read_text(str(temp).replace("_input", "_label")) or "").strip().lower()
+                val = _read_int(str(temp))
+                if val is None:
+                    continue
+                # millideg C
+                c = val / 1000.0 if val > 200 else float(val)
+                if c <= 0 or c > 150:
+                    continue
+                lprio = prio
+                if "package" in label or "tctl" in label or "tdie" in label:
+                    lprio = prio - 1
+                candidates.append((lprio, c))
+    except Exception:
+        pass
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+    # thermal zones
+    try:
+        for tz in Path("/sys/class/thermal").glob("thermal_zone*"):
+            ttype = (_read_text(str(tz / "type")) or "").strip().lower()
+            val = _read_int(str(tz / "temp"))
+            if val is None:
+                continue
+            c = val / 1000.0 if val > 200 else float(val)
+            if c <= 0 or c > 150:
+                continue
+            if any(k in ttype for k in ("x86_pkg_temp", "cpu", "package", "acpitz", "soc")):
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def read_displays() -> List[str]:
+    displays: List[str] = []
+
+    # Helper to format one display
+    def fmt_display(w: int, h: int, hz: float, scale: Optional[float], inches: Optional[int], typ: str) -> str:
+        s = f"{w}x{h}"
+        if scale and abs(scale - 1.0) > 0.01:
+            scale_s = f"{scale:g}"
+            s += f" @ {scale_s}x"
+        if inches:
+            s += f' in {inches}"'
+        hz_s = str(int(round(hz))) if abs(hz - round(hz)) < 0.2 else f"{hz:.3f}".rstrip("0").rstrip(".")
+        s += f", {hz_s} Hz"
+        if typ:
+            s += f" [{typ}]"
+        return s
+
+    # Try niri msg outputs (best on niri)
+    out = _run_cmd_host(["niri", "msg", "outputs"], timeout=2)
+    if out:
+        name = None
+        make = model = connector = ""
+        phys_w = phys_h = None
+        scale = None
+        cur_w = cur_h = cur_hz = None
+        def _push():
+            nonlocal name, make, model, connector, phys_w, phys_h, scale, cur_w, cur_h, cur_hz
+            if cur_w and cur_h and cur_hz:
+                inches = None
+                if phys_w and phys_h:
+                    diag_mm = (phys_w**2 + phys_h**2) ** 0.5
+                    inches = int(round(diag_mm / 25.4))
+                typ = "Built-in" if (connector or "").startswith(("eDP", "LVDS", "DSI")) else "External"
+                displays.append(fmt_display(cur_w, cur_h, cur_hz, scale, inches, typ))
+        for line in out.splitlines():
+            m = re.match(r'^Output\s+"[^"]*"\s+\(([^)]+)\)', line)
+            if m:
+                if name is not None:
+                    _push()
+                connector = m.group(1).strip()
+                name = connector
+                phys_w = phys_h = None
+                scale = None
+                cur_w = cur_h = cur_hz = None
+                continue
+            m = re.search(r"Current mode:\s*(\d+)x(\d+)\s*@\s*([0-9.]+)\s*Hz", line)
+            if m:
+                cur_w, cur_h, cur_hz = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                continue
+            m = re.search(r"Physical size:\s*(\d+)x(\d+)\s*mm", line)
+            if m:
+                phys_w, phys_h = int(m.group(1)), int(m.group(2))
+                continue
+            m = re.search(r"Scale:\s*([0-9.]+)", line)
+            if m:
+                try:
+                    scale = float(m.group(1))
+                except Exception:
+                    scale = None
+                continue
+        if name is not None:
+            _push()
+        if displays:
+            # Match fastfetch feel: built-in first
+            displays.sort(key=lambda s: 0 if "[Built-in]" in s else 1)
+            return displays
+
+    # Try wlr-randr (Wayland wlroots/niri)
+    out = _run_cmd_host(["wlr-randr"], timeout=2)
+    if out:
+        name = None
+        scale = None
+        phys_w = phys_h = None
+        for line in out.splitlines():
+            if not line.startswith(" ") and line.strip():
+                name = line.split()[0].strip()
+                scale = None
+                phys_w = phys_h = None
+                continue
+            m = re.search(r"Physical size:\s*(\d+)x(\d+)\s*mm", line)
+            if m:
+                phys_w, phys_h = int(m.group(1)), int(m.group(2))
+                continue
+            m = re.search(r"Scale:\s*([0-9.]+)", line)
+            if m:
+                try:
+                    scale = float(m.group(1))
+                except Exception:
+                    scale = None
+                continue
+            if name and "current" in line.lower():
+                m = re.search(r"(\d+)\s*x\s*(\d+)\s*px,\s*([0-9.]+)\s*Hz", line)
+                if m:
+                    w, h, hz = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                    inches = None
+                    if phys_w and phys_h:
+                        diag_mm = (phys_w**2 + phys_h**2) ** 0.5
+                        inches = int(round(diag_mm / 25.4))
+                    typ = "Built-in" if name.startswith(("eDP", "LVDS", "DSI")) else "External"
+                    displays.append(fmt_display(w, h, hz, scale, inches, typ))
+                    name = None
+        if displays:
+            displays.sort(key=lambda s: 0 if "[Built-in]" in s else 1)
+            return displays
+
+    # Fallback: sysfs drm
+    try:
+        for p in sorted(Path("/sys/class/drm").glob("card*-*")):
+            status = (_read_text(str(p / "status")) or "").strip()
+            if status != "connected":
+                continue
+            modes = (_read_text(str(p / "modes")) or "").strip().splitlines()
+            if not modes:
+                continue
+            mode = modes[0].strip()
+            m = re.match(r"(\d+)x(\d+)", mode)
+            if not m:
+                continue
+            w, h = int(m.group(1)), int(m.group(2))
+            # refresh rate? not directly in modes; try current mode timing
+            hz = 60.0
+            # connector type
+            conn = p.name.split("-", 1)[1] if "-" in p.name else ""
+            typ = "Built-in" if conn.startswith(("eDP", "LVDS", "DSI")) else "External"
+            inches = None
+            pw = _read_int(str(p / "mmWidth"))
+            ph = _read_int(str(p / "mmHeight"))
+            if pw and ph and pw > 0 and ph > 0:
+                inches = int(round(((pw**2 + ph**2) ** 0.5) / 25.4))
+            displays.append(fmt_display(w, h, hz, None, inches, typ))
+    except Exception:
+        pass
+    return displays
+
+
+def read_local_ip() -> str:
+    # default route interface IPv4
+    out = _run_cmd_host(["ip", "-4", "route", "show", "default"], timeout=1.5)
+    iface = None
+    if out:
+        m = re.search(r"\bdev\s+(\S+)", out)
+        if m:
+            iface = m.group(1)
+    if iface:
+        out2 = _run_cmd_host(["ip", "-4", "-o", "addr", "show", "dev", iface], timeout=1.5)
+        if out2:
+            m2 = re.search(r"inet\s+(\S+)", out2)
+            if m2:
+                return m2.group(1)
+    # fallback: any non-loopback
+    out = _run_cmd_host(["ip", "-4", "-o", "addr", "show", "scope", "global"], timeout=1.5)
+    if out:
+        m = re.search(r"inet\s+(\S+)", out)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def read_locale() -> str:
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(k)
+        if v and v not in ("C", "POSIX"):
+            return v
+    # try locale.conf
+    for path in ("/etc/locale.conf", os.path.expanduser("~/.config/locale.conf")):
+        t = _read_text(path) or ""
+        for line in t.splitlines():
+            if line.startswith("LANG="):
+                return line.split("=", 1)[1].strip().strip('"')
+    return ""
+
+
 def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None) -> Tuple[Snapshot, List[Tuple[str, List[int]]]]:
     u = platform_uname()
     cpu_stat = read_cpu_stat()
@@ -643,21 +972,41 @@ def collect_snapshot(prev_cpu_stat: Optional[List[Tuple[str, List[int]]]] = None
     snap = Snapshot()
     snap.hostname = u.get("nodename", "")
     snap.username = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
-    snap.os_name = read_os_name()
-    snap.kernel = u.get("release", "")
+    snap.os_arch = read_os_arch()
+    os_name = read_os_name()
+    snap.os_name = f"{os_name} {snap.os_arch}".strip() if snap.os_arch and snap.os_arch not in os_name else os_name
+    snap.host = read_host()
+    # Fastfetch shows "Linux <release>" for kernel
+    snap.kernel = f"{u.get('sysname', 'Linux')} {u.get('release', '')}".strip()
     snap.uptime_s = read_uptime_seconds()
     snap.shell = read_shell()
+    # make shell prettier like "zsh 5.9" if possible
+    if snap.shell:
+        sh_ver = _run_cmd_host([snap.shell, "--version"], timeout=1)
+        if sh_ver:
+            m = re.search(r"(\d+\.\d+(?:\.\d+)?)", sh_ver)
+            if m and m.group(1) not in snap.shell:
+                snap.shell = f"{snap.shell} {m.group(1)}"
     snap.de, snap.wm = read_de_wm()
+    # Avoid duplicating WM as DE (niri/sway/hyprland are WMs, not DEs)
+    if snap.de and snap.wm and snap.de.lower() in snap.wm.lower():
+        snap.de = ""
+    if snap.de and snap.de.lower() in ("niri", "sway", "hyprland", "i3", "bspwm", "dwm", "awesome", "qtile", "xmonad"):
+        snap.de = ""
     snap.term = read_terminal()
     snap.packages = read_packages_cached()
     snap.cpu_model = read_cpu_model()
     snap.cpu_cores, snap.cpu_threads = count_cpu_cores()
     snap.cpu_freqs_khz = read_cpu_freqs_khz()
     snap.cpu_freq_min_mhz, snap.cpu_freq_max_mhz = read_cpu_freq_limits_mhz()
+    snap.cpu_temp = read_cpu_temp()
     snap.loadavg = read_loadavg()
     snap.mem = read_meminfo()
     snap.gpu = read_gpu_info()
     snap.disks = read_disks()
+    snap.displays = read_displays()
+    snap.local_ip = read_local_ip()
+    snap.locale = read_locale()
 
     snap.cpu_usage_total = cpu_usage.get("cpu", 0.0)
     # per-core in order cpu0..cpuN
@@ -698,6 +1047,24 @@ class Style:
             return text
         return f"\033[{code}m{text}\033[0m"
 
+    def _fg(self, hex_color: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        hex_color = hex_color.lstrip("#")
+        r = int(hex_color[0:2], 16)
+        g = int(hex_color[2:4], 16)
+        b = int(hex_color[4:6], 16)
+        return f"\033[38;2;{r};{g};{b}m{text}\033[0m"
+
+    def _fg_bold(self, hex_color: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        hex_color = hex_color.lstrip("#")
+        r = int(hex_color[0:2], 16)
+        g = int(hex_color[2:4], 16)
+        b = int(hex_color[4:6], 16)
+        return f"\033[1;38;2;{r};{g};{b}m{text}\033[0m"
+
     def bold(self, t: str) -> str: return self._wrap("1", t)
     def dim(self, t: str) -> str: return self._wrap("2", t)
     def cyan(self, t: str) -> str: return self._wrap("36", t)
@@ -710,19 +1077,48 @@ class Style:
     def bold_white(self, t: str) -> str: return self._wrap("1;37", t)
     def bold_green(self, t: str) -> str: return self._wrap("1;32", t)
 
+    # Tokyo Night palette (matches user's fastfetch config)
+    def key(self, t: str) -> str: return self._fg("#7aa2f7", t)
+    def title_user(self, t: str) -> str: return self._fg_bold("#bb9af7", t)
+    def title_host(self, t: str) -> str: return self._fg_bold("#7aa2f7", t)
+    def title_at(self, t: str) -> str: return self._fg("#c0caf5", t)
+    def sep(self, t: str) -> str: return self._fg("#565f89", t)
+    def output(self, t: str) -> str: return self._fg("#c0caf5", t)
+    def value(self, t: str) -> str: return self._fg("#c0caf5", t)
+    def section(self, t: str) -> str: return self._fg_bold("#7dcfff", t)
+    def muted(self, t: str) -> str: return self._fg("#565f89", t)
+
+
+def _pct_color(st: Style, p: float) -> str:
+    if p < 60:
+        return "#9ece6a"
+    if p < 85:
+        return "#e0af68"
+    return "#f7768e"
+
 
 def color_for_pct(st: Style, p: float, text: str) -> str:
-    if p < 60:
-        return st.green(text)
-    if p < 85:
-        return st.yellow(text)
-    return st.red(text)
+    if not st.enabled:
+        return text
+    return st._fg(_pct_color(st, p), text)
+
+
+def render_bar(st: Style, used: float, total: float, width: int = 16) -> str:
+    """Two-tone bar like fastfetch: elapsed colored by pct, total dim gray."""
+    width = max(1, width)
+    p100 = pct(used, total)
+    filled = int(round((p100 / 100.0) * width))
+    filled = max(0, min(width, filled))
+    elapsed = "━" * filled
+    remaining = "─" * (width - filled)
+    if not st.enabled:
+        return elapsed + remaining
+    return st._fg(_pct_color(st, p100), elapsed) + st._fg("#3b4261", remaining)
 
 
 def color_bar(st: Style, used: float, total: float, width: int = 22) -> str:
-    b = bar(used, total, width=width)
-    p = pct(used, total)
-    return color_for_pct(st, p, b)
+    # Back-compat name
+    return render_bar(st, used, total, width=width)
 
 
 def fmt_pct(st: Style, used: float, total: float) -> str:
@@ -730,102 +1126,161 @@ def fmt_pct(st: Style, used: float, total: float) -> str:
     return color_for_pct(st, p, f"{p:5.1f}%")
 
 
+def _fmt_bar_pct(st: Style, used: float, total: float, width: int = 16) -> str:
+    """Bar + percentage like fastfetch: ' ━━━━━━━─────────  (45%)'"""
+    p100 = pct(used, total)
+    bar_s = render_bar(st, used, total, width=width)
+    pct_s = color_for_pct(st, p100, f"({p100:.0f}%)")
+    return f" {bar_s}  {pct_s}"
+
+
+def _fmt_bar_used_total(st: Style, used: float, total: float, width: int = 16) -> str:
+    """Bar + used/total + (pct) like fastfetch memory/disk."""
+    p100 = pct(used, total)
+    bar_s = render_bar(st, used, total, width=width)
+    pct_s = color_for_pct(st, p100, f"({p100:.0f}%)")
+    return f" {bar_s}  {human_bytes_si(used)} / {human_bytes_si(total)} {pct_s}"
+
+
+def _fmt_uptime_short(seconds: float) -> str:
+    s = int(max(0, seconds))
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d} day{'s' if d != 1 else ''}")
+    if h:
+        parts.append(f"{h} hour{'s' if h != 1 else ''}")
+    if m or not parts:
+        parts.append(f"{m} min{'s' if m != 1 else ''}")
+    # match fastfetch short-ish feel: "22 mins" / "1 hour, 5 mins"
+    # but keep simple
+    if len(parts) == 1:
+        return parts[0]
+    if d and h and m:
+        return f"{d} days, {h} hours, {m} mins"
+    if d and h:
+        return f"{d} days, {h} hours"
+    if d and m:
+        return f"{d} days, {m} mins"
+    if h and m:
+        return f"{h} hours, {m} mins"
+    return ", ".join(parts)
+
+
+def _icon_label(st: Style, icon: str, label: str, width: int = 14) -> str:
+    # fastfetch "both-1" style: icon + space + label, padded to width
+    text = f"{icon} {label}"
+    # pad by visible chars
+    pad = max(0, width - len(text))
+    padded = text + (" " * pad)
+    return st.key(padded)
+
+
 def build_info_lines(snap: Snapshot, st: Style) -> List[str]:
     lines: List[str] = []
-    title_user = st.bold_cyan(snap.username) if snap.username else ""
-    title_host = st.bold_cyan(snap.hostname) if snap.hostname else ""
-    if title_user and title_host:
-        lines.append(f"{title_user}{st.dim('@')}{title_host}")
-    else:
-        lines.append(title_host or title_user or st.bold_cyan("fflive"))
 
-    sep = "─" * max(28, len(snap.username) + 1 + len(snap.hostname) + 2)
-    lines.append(st.dim(sep))
+    # Title
+    user = snap.username or "user"
+    host = snap.hostname or "host"
+    lines.append(f"{st.title_user(user)}{st.title_at('@')}{st.title_host(host)}")
 
-    def kv(label: str, value: str) -> str:
-        return f"{st.bold_cyan(label.ljust(10))} {value}"
+    # Separator
+    sep_len = max(14, len(user) + 1 + len(host))
+    lines.append(st.sep("─" * sep_len))
 
-    lines.append(kv("OS", snap.os_name))
-    lines.append(kv("Kernel", snap.kernel))
-    lines.append(kv("Uptime", format_uptime(snap.uptime_s)))
+    def kv(icon: str, label: str, value: str) -> str:
+        return f"{_icon_label(st, icon, label)}{st.sep('  ›  ')}{st.value(value)}"
+
+    # System info (matches fastfetch config.jsonc)
+    lines.append(kv("", "Sistema", snap.os_name))
+    if snap.host:
+        lines.append(kv("󰌢", "Equipo", snap.host))
+    lines.append(kv("", "Kernel", snap.kernel))
+    lines.append(kv("", "Activo", _fmt_uptime_short(snap.uptime_s)))
     if snap.packages:
-        lines.append(kv("Packages", snap.packages))
+        lines.append(kv("󰏖", "Paquetes", snap.packages))
     if snap.shell:
-        lines.append(kv("Shell", snap.shell))
-    if snap.de:
-        lines.append(kv("DE/WM", snap.de))
+        lines.append(kv("", "Shell", snap.shell))
     if snap.term:
-        lines.append(kv("Terminal", snap.term))
-    lines.append("")
-    cores = f"{snap.cpu_cores}C/{snap.cpu_threads}T" if snap.cpu_cores != snap.cpu_threads else f"{snap.cpu_cores} cores"
-    lines.append(kv("CPU", f"{snap.cpu_model} {st.dim('(' + cores + ')')}"))
-    lines.append("")
+        lines.append(kv("", "Terminal", snap.term))
+    if snap.de:
+        lines.append(kv("", "Escritorio", snap.de))
+    if snap.wm:
+        lines.append(kv("", "WM", snap.wm))
+    for disp in snap.displays:
+        lines.append(kv("󰍹", "Pantalla", disp))
 
-    avg_mhz = avg_freq_mhz(snap.cpu_freqs_khz)
-    freq_str = f"{st.bold_white(format_freq_mhz(avg_mhz))}"
-    if snap.cpu_freq_min_mhz and snap.cpu_freq_max_mhz:
-        freq_str += st.dim(f"  [{snap.cpu_freq_min_mhz:.0f}-{snap.cpu_freq_max_mhz:.0f} MHz]")
-    if snap.cpu_freqs_khz:
-        per = " ".join(str(int(k/1000)) for k in snap.cpu_freqs_khz)
-        freq_str += st.dim(f"  ({per})")
-    lines.append(kv("Freq", freq_str))
+    lines.append("")
+    lines.append(st.section("▸ Recursos"))
+    lines.append(st.muted("·" * 14))
 
+    # CPU
+    cpu_val = snap.cpu_model
+    if snap.cpu_threads:
+        cpu_val += f" ({snap.cpu_threads})"
+    freq = avg_freq_mhz(snap.cpu_freqs_khz)
+    if freq > 0:
+        ghz = freq / 1000.0
+        cpu_val += f" @ {ghz:.2f} GHz"
+    if snap.cpu_temp is not None:
+        cpu_val += f" - {snap.cpu_temp:.1f}°C"
+    lines.append(kv("", "CPU", cpu_val))
+
+    # CPU usage bar
     cpu_p = snap.cpu_usage_total
-    cpu_bar_s = color_bar(st, cpu_p, 100.0, width=24)
-    lines.append(kv("CPU Uso", f"{cpu_bar_s} {fmt_pct(st, cpu_p, 100.0)}"))
-    if snap.cpu_usage_per_core:
-        core_parts = []
-        for i, c in enumerate(snap.cpu_usage_per_core):
-            core_parts.append(f"{st.dim(str(i))}:{color_for_pct(st, c, f'{c:4.0f}%')}")
-        chunk = 4
-        for j in range(0, len(core_parts), chunk):
-            prefix = " " * 11 if j > 0 else " " * 11
-            lines.append(f"{prefix}{'  '.join(core_parts[j:j+chunk])}")
+    cpu_bar_s = _fmt_bar_pct(st, cpu_p, 100.0, width=16)
+    lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU')}{st.sep('  ›  ')}{cpu_bar_s}")
 
-    la1, la5, la15 = snap.loadavg
-    lines.append(kv("Load", f"{la1:.2f}  {la5:.2f}  {la15:.2f}"))
-    lines.append("")
+    # GPU
+    g = snap.gpu
+    gpu_val = g.name
+    if g.driver:
+        gpu_val += f" ({g.driver})"
+    if g.freq_mhz is not None:
+        ghz = g.freq_mhz / 1000.0
+        if ghz >= 1:
+            gpu_val += f" @ {ghz:.2f} GHz"
+        else:
+            gpu_val += f" @ {g.freq_mhz / 1000.0:.2f} GHz"
+    if g.temp_c is not None:
+        gpu_val += f" · {g.temp_c:.0f}°C"
+    lines.append(kv("󰾲", "GPU", gpu_val))
 
+    # RAM
     mu, mt = mem_used(snap.mem)
-    ram_bar_s = color_bar(st, mu, mt, width=24)
-    lines.append(kv("RAM", f"{ram_bar_s} {fmt_pct(st, mu, mt)}  {st.dim(human_bytes(mu) + ' / ' + human_bytes(mt))}"))
+    lines.append(f"{_icon_label(st, '', 'RAM')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, mu, mt, width=16)}")
 
+    # Swap
     su, stt = swap_used(snap.mem)
     if stt > 0:
-        swap_bar_s = color_bar(st, su, stt, width=24)
-        lines.append(kv("Swap", f"{swap_bar_s} {fmt_pct(st, su, stt)}  {st.dim(human_bytes(su) + ' / ' + human_bytes(stt))}"))
+        lines.append(f"{_icon_label(st, '󰓡', 'Swap')}{st.sep('  ›  ')}{_fmt_bar_used_total(st, su, stt, width=16)}")
     else:
-        lines.append(kv("Swap", st.dim("no disponible")))
+        lines.append(kv("󰓡", "Swap", "Disabled"))
+
+    # Disks (match fastfetch config: show /)
+    shown = [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]
+    for d in shown:
+        label = f"Disco {d.mount}".rstrip()
+        bar_s = _fmt_bar_used_total(st, d.used, d.total, width=16)
+        extra = f" - {d.fstype}" if d.fstype else ""
+        lines.append(f"{_icon_label(st, '', label)}{st.sep('  ›  ')}{bar_s}{st.value(extra)}")
 
     lines.append("")
-    g = snap.gpu
-    lines.append(kv("GPU", g.name))
-    if g.freq_mhz is not None:
-        if g.freq_max_mhz and g.freq_max_mhz > 0:
-            gbar = color_bar(st, g.freq_mhz, g.freq_max_mhz, width=24)
-            gf = f"{gbar} {st.bold_white(str(g.freq_mhz) + ' MHz')}{st.dim(' / ' + str(g.freq_max_mhz) + ' MHz')}"
-        else:
-            gf = f"{g.freq_mhz} MHz"
-        lines.append(kv("GPU Freq", gf))
-    else:
-        lines.append(kv("GPU Freq", st.dim("no disponible")))
-
-    if g.mem_bytes:
-        label = g.mem_label or "VRAM"
-        lines.append(kv("VRAM", f"{human_bytes(g.mem_bytes)}  {st.dim('(' + label + ')')}"))
-    else:
-        label = g.mem_label or "Compartida con RAM"
-        lines.append(kv("VRAM", st.dim(label)))
+    if snap.local_ip:
+        lines.append(kv("󰩟", "Red", snap.local_ip))
+    if snap.locale:
+        lines.append(kv("", "Idioma", snap.locale))
 
     lines.append("")
-    for d in snap.disks:
-        dbar = color_bar(st, d.used, d.total, width=24)
-        mount = d.mount
-        src = f" {st.dim('(' + d.source + ')')}" if d.source else ""
-        lines.append(kv("Disco", f"{dbar} {fmt_pct(st, d.used, d.total)}  {st.dim(human_bytes(d.used) + ' / ' + human_bytes(d.total))}  {st.bold_white(mount)}{src}"))
+    # Color dots like fastfetch "colors" module (circle)
+    dots = []
+    colors = ["#3b4261", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5"]
+    for c in colors:
+        dots.append(st._fg(c, "●"))
+    lines.append(" ".join(dots))
 
-    lines.append("")
-    lines.append(st.dim("  ESC / q / Ctrl+C para salir  •  fflive"))
     return lines
 # -------------------------
 # Terminal / image helpers
@@ -859,6 +1314,189 @@ def cell_pixel_size() -> Tuple[int, int]:
     if cols > 0 and rows > 0 and xpix > 0 and ypix > 0:
         return max(1, xpix // cols), max(1, ypix // rows)
     return 10, 20
+
+
+def _sixel_encode_rgba(pixels: bytes, width: int, height: int) -> bytes:
+    # Encode RGBA pixels as sixel (6x6x6 color cube).
+    def q(v): return min(5, v * 6 // 256)
+    def to_idx(r, g, b): return q(r) * 36 + q(g) * 6 + q(b)
+    def pal_rgb(idx):
+        rq = idx // 36
+        gq = (idx % 36) // 6
+        bq = idx % 6
+        return int(rq * 100 / 5), int(gq * 100 / 5), int(bq * 100 / 5)
+
+    n = width * height
+    idxs = [0] * n
+    used = set()
+    for y in range(height):
+        row_off = y * width
+        for x in range(width):
+            off = (row_off + x) * 4
+            r, g, b, a = pixels[off:off + 4]
+            if a < 32:
+                r, g, b = 0, 0, 0
+            i = to_idx(r, g, b)
+            idxs[row_off + x] = i
+            used.add(i)
+
+    out: List[str] = []
+    out.append('\x1bPq')
+    out.append(f'"1;1;{width};{height}')
+    for i in sorted(used):
+        rr, gg, bb = pal_rgb(i)
+        out.append(f'#{i};2;{rr};{gg};{bb}')
+
+    for band_y in range(0, height, 6):
+        if band_y > 0:
+            out.append('-')
+        first = True
+        band_colors = set()
+        for dy in range(6):
+            y = band_y + dy
+            if y >= height:
+                break
+            row_off = y * width
+            for x in range(width):
+                band_colors.add(idxs[row_off + x])
+        for color in sorted(band_colors):
+            bits = bytearray(width)
+            any_set = False
+            for dy in range(6):
+                y = band_y + dy
+                if y >= height:
+                    break
+                mask = 1 << dy
+                row_off = y * width
+                for x in range(width):
+                    if idxs[row_off + x] == color:
+                        bits[x] |= mask
+                        any_set = True
+            if not any_set:
+                continue
+            if not first:
+                out.append('$')
+            out.append(f'#{color}')
+            i = 0
+            while i < width:
+                v = bits[i]
+                j = i + 1
+                while j < width and bits[j] == v and (j - i) < 255:
+                    j += 1
+                count = j - i
+                ch = chr(63 + v)
+                if count > 3:
+                    out.append(f'!{count}{ch}')
+                elif count == 3:
+                    out.append(ch * 3)
+                elif count == 2:
+                    out.append(ch * 2)
+                else:
+                    out.append(ch)
+                i = j
+            first = False
+    out.append('\x1b\\')
+    return ''.join(out).encode('ascii', errors='ignore')
+
+
+def render_kitty_raw(path: str, cols: int, rows: int) -> Optional[bytes]:
+    """Render image via kitty graphics protocol (raw RGBA chunks)."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        import base64
+        # get RGBA pixels via ffmpeg at target pixel size
+        cw, ch = cell_pixel_size()
+        px_w = max(32, cols * cw)
+        px_h = max(32, rows * ch)
+        cmd = [
+            'ffmpeg', '-v', 'error', '-i', path,
+            '-vf', f'scale={px_w}:{px_h}:flags=lanczos',
+            '-frames:v', '1',
+            '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'
+        ]
+        r = subprocess.run(cmd, capture_output=True, timeout=10)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        raw = r.stdout[:px_w * px_h * 4]
+        b64 = base64.standard_b64encode(raw).decode('ascii')
+        # chunked kitty transmission (a=T transmit+display, f=32 RGBA, t=d direct)
+        out = []
+        chunk_size = 4096
+        pos = 0
+        first = True
+        while pos < len(b64):
+            chunk = b64[pos:pos+chunk_size]
+            pos += chunk_size
+            m = 1 if pos < len(b64) else 0
+            if first:
+                out.append(f"\033_Ga=T,f=32,s={px_w},v={px_h},c={cols},r={rows},C=1,t=d,m={m};{chunk}\033\\")
+                first = False
+            else:
+                out.append(f"\033_Gm={m};{chunk}\033\\")
+        if not out:
+            return None
+        return "".join(out).encode('ascii')
+    except Exception:
+        return None
+
+
+def _kitty_supported() -> bool:
+    return bool(
+        os.environ.get("KITTY_WINDOW_ID")
+        or os.environ.get("KONSOLE_VERSION")
+        or os.environ.get("WEZTERM_EXECUTABLE")
+        or os.environ.get("GHOSTTY_RESOURCES_DIR")
+        or os.environ.get("TERM") == "xterm-kitty"
+    )
+
+
+def render_kitty(path: str, cols: int, rows: int) -> Optional[bytes]:
+    """Render image via kitty graphics protocol (best quality, original)."""
+    if not path or not os.path.exists(path):
+        return None
+    place = f"--place={cols}x{rows}@0x0"
+    # Prefer kitten icat when available
+    cmds = [
+        ["kitten", "icat", "--transfer-mode=file", "--align=left", place, "--scale-up", path],
+        ["kitty", "+kitten", "icat", "--transfer-mode=file", "--align=left", place, "--scale-up", path],
+    ]
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=10)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        except Exception:
+            continue
+    # Raw protocol when terminal is known to support kitty graphics
+    if _kitty_supported():
+        raw = render_kitty_raw(path, cols, rows)
+        if raw:
+            return raw
+    return None
+
+
+def render_sixel(path: str, pixel_width: int, pixel_height: int) -> Optional[bytes]:
+    # Render image as sixel bytes using ffmpeg + built-in encoder.
+    if not path or not os.path.exists(path):
+        return None
+    # decode & scale with ffmpeg to raw RGBA
+    cmd = [
+        'ffmpeg', '-v', 'error', '-i', path,
+        '-vf', f'scale={pixel_width}:{pixel_height}:flags=lanczos',
+        '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=10)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        expected = pixel_width * pixel_height * 4
+        if len(r.stdout) < expected:
+            return None
+        return _sixel_encode_rgba(r.stdout[:expected], pixel_width, pixel_height)
+    except Exception:
+        return None
 
 
 def sixel_cell_span(pixel_width: int, pixel_height: int) -> Tuple[int, int]:
@@ -986,7 +1624,7 @@ def _restore_term(fd: int, old) -> None:
         pass
 
 
-def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> int:
+def run_live(interval: float, once: bool, no_color: bool, image_path: str, image_protocol: str = "auto") -> int:
     color = _supports_color() and not no_color
     st = Style(enabled=color)
 
@@ -1014,27 +1652,6 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
     fd = sys.stdin.fileno()
     old_term = _enter_cbreak(fd)
 
-    rows, cols, _xpix, _ypix = get_term_size()
-
-    # Decide image size in terminal cells (half-block: 2 vertical pixels per row)
-    max_img_cols = max(18, min(38, cols - 74))
-    aspect = image_aspect(image_path) or (700 / 1358)  # width/height
-    img_cols_target = max_img_cols
-    img_rows_target = max(10, int((img_cols_target / aspect) / 2))
-    max_rows_avail = max(10, rows - 2)
-    if img_rows_target > max_rows_avail:
-        img_rows_target = max_rows_avail
-        img_cols_target = max(10, int(img_rows_target * 2 * aspect))
-
-    image_lines = render_halfblock(image_path, img_cols_target, img_rows_target) if image_path else None
-    if image_lines:
-        img_cols_span = img_cols_target
-        img_rows_span = len(image_lines)
-    else:
-        img_cols_span = 0
-        img_rows_span = 0
-    info_col = (img_cols_span + 4) if image_lines else 2  # 1-based
-
     stop = {"flag": False}
 
     def _handle(_sig, _frame):
@@ -1051,6 +1668,10 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
 
     prev_info: List[str] = []
     first = True
+    sixel_data: Optional[bytes] = None
+    img_cols_span = 0
+    img_rows_span = 0
+    info_col = 2
 
     try:
         while not stop["flag"]:
@@ -1059,26 +1680,142 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str) -> in
             info = build_info_lines(snap, st)
 
             if first:
-                # Draw image once (half-block ANSI), then full panel
-                out: List[str] = []
-                out.append("\033[?2026h")
-                if image_lines:
-                    for i, img_line in enumerate(image_lines):
-                        out.append(f"\033[{i+1};1H")
-                        out.append(img_line)
-                for i, line in enumerate(info):
-                    row = i + 1
-                    out.append(f"\033[{row};{info_col}H\033[K")
-                    out.append(line)
-                total_rows = max(len(info), img_rows_span)
-                for i in range(len(info), total_rows):
-                    out.append(f"\033[{i+1};{info_col}H\033[K")
-                out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
-                out.append("\033[?2026l")
-                sys.stdout.write("".join(out))
-                sys.stdout.flush()
-                first = False
-                prev_info = list(info)
+                # Size image to match the full info height
+                if image_path:
+                    rows_now, cols_now, _xp, _yp = get_term_size()
+                    aspect = image_aspect(image_path) or (700 / 1358)  # width/height
+                    cw, ch = cell_pixel_size()
+                    img_rows_target = max(6, len(info))
+                    max_rows_avail = max(6, rows_now - 2)
+                    img_rows_target = min(img_rows_target, max_rows_avail)
+                    # compute cols from aspect using cell ratio
+                    img_cols_target = max(10, int(img_rows_target * aspect * (ch / max(1, cw))))
+                    max_img_cols = max(10, cols_now - 60)
+                    if img_cols_target > max_img_cols:
+                        img_cols_target = max_img_cols
+                        img_rows_target = max(6, int(img_cols_target / max(0.01, aspect) * (cw / max(1, ch))))
+
+                    image_payload: Optional[bytes] = None
+                    image_mode = ""
+                    proto = image_protocol
+
+                    def _try_kitty():
+                        p = render_kitty(image_path, img_cols_target, img_rows_target)
+                        if p:
+                            return p, "kitty", img_cols_target, img_rows_target
+                        # force raw kitty when explicitly requested
+                        if proto == "kitty":
+                            p = render_kitty_raw(image_path, img_cols_target, img_rows_target)
+                            if p:
+                                return p, "kitty", img_cols_target, img_rows_target
+                        return None, "", 0, 0
+
+                    def _try_sixel():
+                        img_height_px = max(32, img_rows_target * ch)
+                        img_width_px = max(32, int(img_height_px * aspect))
+                        p = render_sixel(image_path, img_width_px, img_height_px)
+                        if p:
+                            sc, sr = sixel_cell_span(img_width_px, img_height_px)
+                            return p, "sixel", sc, sr
+                        return None, "", 0, 0
+
+                    def _try_halfblock():
+                        half = render_halfblock(image_path, img_cols_target, img_rows_target)
+                        return half
+
+                    if proto == "kitty":
+                        image_payload, image_mode, img_cols_span, img_rows_span = _try_kitty()
+                    elif proto == "sixel":
+                        image_payload, image_mode, img_cols_span, img_rows_span = _try_sixel()
+                    elif proto == "halfblock":
+                        image_payload = None
+                    else:
+                        # auto: kitty -> sixel -> halfblock
+                        image_payload, image_mode, img_cols_span, img_rows_span = _try_kitty()
+                        if not image_payload:
+                            image_payload, image_mode, img_cols_span, img_rows_span = _try_sixel()
+
+                    if image_payload:
+                        info_col = img_cols_span + 4
+                    else:
+                        # halfblock fallback or explicit halfblock
+                        half = _try_halfblock() if proto in ("auto", "halfblock") else None
+                        if half:
+                            out: List[str] = []
+                            out.append("\033[?2026h")
+                            for i, img_line in enumerate(half):
+                                out.append(f"\033[{i+1};1H")
+                                out.append(img_line)
+                            for i, line in enumerate(info):
+                                row = i + 1
+                                out.append(f"\033[{row};{img_cols_target + 4}H\033[K")
+                                out.append(line)
+                            out.append("\033[?2026l")
+                            sys.stdout.write("".join(out))
+                            sys.stdout.flush()
+                            img_cols_span = img_cols_target
+                            img_rows_span = len(half)
+                            info_col = img_cols_target + 4
+                            first = False
+                            prev_info = list(info)
+                            image_payload = None
+                        else:
+                            img_cols_span = 0
+                            img_rows_span = 0
+                            info_col = 2
+
+                    if first and image_payload:
+                        out: List[str] = []
+                        out.append("\033[?2026h")
+                        out.append("\033[1;1H")
+                        sys.stdout.write("".join(out))
+                        sys.stdout.flush()
+                        try:
+                            sys.stdout.buffer.write(image_payload)
+                            sys.stdout.buffer.flush()
+                        except Exception:
+                            sys.stdout.write(image_payload.decode('ascii', errors='ignore'))
+                            sys.stdout.flush()
+                        out = ["\033[?2026h"]
+                        for i, line in enumerate(info):
+                            row = i + 1
+                            out.append(f"\033[{row};{info_col}H\033[K")
+                            out.append(line)
+                        total_rows = max(len(info), img_rows_span)
+                        for i in range(len(info), total_rows):
+                            out.append(f"\033[{i+1};{info_col}H\033[K")
+                        out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
+                        out.append("\033[?2026l")
+                        sys.stdout.write("".join(out))
+                        sys.stdout.flush()
+                        first = False
+                        prev_info = list(info)
+                    elif first and not image_payload:
+                        # no image, just draw info
+                        out: List[str] = []
+                        out.append("\033[?2026h")
+                        for i, line in enumerate(info):
+                            row = i + 1
+                            out.append(f"\033[{row};{info_col}H\033[K")
+                            out.append(line)
+                        out.append("\033[?2026l")
+                        sys.stdout.write("".join(out))
+                        sys.stdout.flush()
+                        first = False
+                        prev_info = list(info)
+                else:
+                    # no image path
+                    out: List[str] = []
+                    out.append("\033[?2026h")
+                    for i, line in enumerate(info):
+                        row = i + 1
+                        out.append(f"\033[{row};{info_col}H\033[K")
+                        out.append(line)
+                    out.append("\033[?2026l")
+                    sys.stdout.write("".join(out))
+                    sys.stdout.flush()
+                    first = False
+                    prev_info = list(info)
             else:
                 # Update only changed info lines (values/graphs only) - never touch image
                 out: List[str] = []
@@ -1158,6 +1895,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"Image path (default: {DEFAULT_IMAGE})")
     p.add_argument("--no-image", action="store_true",
                    help="Disable image rendering")
+    p.add_argument("--protocol", choices=["auto", "kitty", "sixel", "halfblock"], default="auto",
+                   help="Image protocol (default: auto)")
     return p
 
 
@@ -1167,7 +1906,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if interval < 0.2:
         interval = 0.2
     image = "" if args.no_image else args.image
-    return run_live(interval=interval, once=args.once, no_color=args.no_color, image_path=image)
+    return run_live(interval=interval, once=args.once, no_color=args.no_color, image_path=image, image_protocol=args.protocol)
 
 
 if __name__ == "__main__":

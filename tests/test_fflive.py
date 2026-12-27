@@ -23,17 +23,17 @@ def test_human_bytes_binary():
 
 def test_bar_basic():
     b = fflive.bar(50, 100, width=10)
-    assert "█" in b
-    assert "░" in b
+    assert "━" in b
+    assert "─" in b
     # 50% of 10 = 5 filled
-    assert b.count("█") == 5
-    assert b.count("░") == 5
+    assert b.count("━") == 5
+    assert b.count("─") == 5
 
 
 def test_bar_clamps():
-    assert fflive.bar(-5, 100, width=10).count("█") == 0
-    assert fflive.bar(200, 100, width=10).count("░") == 0
-    assert fflive.bar(50, 0, width=10).count("█") == 0
+    assert fflive.bar(-5, 100, width=10).count("━") == 0
+    assert fflive.bar(200, 100, width=10).count("─") == 0
+    assert fflive.bar(50, 0, width=10).count("━") == 0
 
 
 def test_parse_meminfo():
@@ -85,19 +85,34 @@ def test_pct():
 
 def test_render_snapshot_lines_returns_list():
     snap = fflive.Snapshot(
-        hostname="h", username="u", os_name="Arch", kernel="k",
-        uptime_s=120, cpu_model="CPU", cpu_cores=2, cpu_threads=4,
+        hostname="h", username="u", os_name="Arch Linux", os_arch="x86_64", kernel="Linux 6.0", host="80JK (Flex 3-1470)",
+        uptime_s=120, cpu_model="Intel(R) Core(TM) i7-5500U", cpu_cores=2, cpu_threads=4,
         cpu_freqs_khz=[2400000, 2500000], cpu_freq_min_mhz=500.0, cpu_freq_max_mhz=3000.0,
         cpu_usage_total=10.0, cpu_usage_per_core=[10.0, 20.0],
         loadavg=(0.1, 0.2, 0.3),
-        mem={"MemTotal": 8*1024**3, "MemAvailable": 4*1024**3, "SwapTotal": 0, "SwapFree": 0},
-        gpu=fflive.GpuInfo(name="GPU", freq_mhz=300, freq_max_mhz=950, mem_bytes=256*1024**2, mem_label="Apertura GPU (compartida)"),
+        mem={"MemTotal": 8*1024**3, "MemAvailable": 4*1024**3, "SwapTotal": 2*1024**3, "SwapFree": 2*1024**3},
+        gpu=fflive.GpuInfo(name="HD Graphics 5500", driver="i915", freq_mhz=950, freq_max_mhz=950, mem_label="Compartida con RAM"),
         disks=[fflive.DiskUsage(mount="/", fstype="btrfs", total=100, used=40, free=60, source="/dev/sda2")],
+        shell="zsh 5.9", term="konsole", wm="niri 26.04 (Wayland)",
+        packages="867 (pacman)", local_ip="192.168.0.9/24", locale="es_HN.UTF-8",
+        displays=["1920x1080 @ 60 Hz [Built-in]"], cpu_temp=50.0,
     )
     lines = fflive.render_snapshot_lines(snap, fflive.Style(enabled=False))
     assert isinstance(lines, list)
     assert len(lines) > 5
     joined = "\n".join(lines)
-    assert "CPU Uso" in joined
-    assert "GPU Freq" in joined
+    # fastfetch-like labels/info
+    assert "Sistema" in joined
+    assert "Equipo" in joined
+    assert "Kernel" in joined
+    assert "Activo" in joined
+    assert "CPU" in joined
+    assert "Carga CPU" in joined
     assert "RAM" in joined
+    assert "Swap" in joined
+    assert "Disco /" in joined
+    assert "Red" in joined
+    assert "Idioma" in joined
+    assert "Recursos" in joined
+    assert "━" in joined or "─" in joined
+    assert "u@h" in joined
