@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.13"
+__version__ = "0.0.14"
 
 import argparse
 import fcntl
@@ -1400,8 +1400,8 @@ def build_info_lines(
     if compact is None:
         compact = available_width <= 78
     bw = max(6, bar_width)
-    # 12 celdas compactas: cubre tambien etiquetas largas como "Escritorio".
-    label_width = 12 if compact else 14
+    # Etiquetas más cortas en compacto para que quepa más información.
+    label_width = 10 if compact else 14
     value_separator = " › " if compact else "  ›  "
 
     # Título
@@ -1442,11 +1442,17 @@ def build_info_lines(
     lines.append(kv("", "Sistema", snap.os_name, color="system"))
     if snap.host:
         lines.append(kv("󰌢", "Equipo", snap.host, color="system"))
-    lines.append(kv("", "Kernel", snap.kernel, color="system"))
+    kernel = snap.kernel
+    if compact:
+        kernel = kernel.replace("Linux ", "", 1)
+    lines.append(kv("", "Kernel", kernel, color="system"))
     uptime = _fmt_uptime_compact(snap.uptime_s) if compact else _fmt_uptime_short(snap.uptime_s)
     lines.append(kv("", "Activo", uptime, color="system"))
     if snap.packages:
-        lines.append(kv("󰏖", "Paquetes", snap.packages, color="system"))
+        pkgs = snap.packages
+        if compact:
+            pkgs = pkgs.replace(" (flatpak-system)", " fp-sys").replace(" (flatpak-user)", " fp-user").replace(" (pacman)", " pac")
+        lines.append(kv("󰏖", "Paquetes", pkgs, color="system"))
     # Mantener una fila por dato: evita que Shell/Terminal o Escritorio/WM
     # compartan una línea y que el segundo campo se desplace al ajustarse.
     if snap.shell:
@@ -1456,9 +1462,17 @@ def build_info_lines(
     if snap.de:
         lines.append(kv("", "Escritorio", snap.de, color="system"))
     if snap.wm:
-        lines.append(kv("", "WM", snap.wm, color="system"))
+        wm = snap.wm
+        if compact:
+            wm = wm.replace(" (Wayland)", "").replace(" (X11)", "")
+        lines.append(kv("", "WM", wm, color="system"))
     for disp in snap.displays:
-        lines.append(kv("󰍹", "Pantalla", disp, color="system"))
+        d = disp
+        if compact:
+            d = re.sub(r'\s*@\s*([0-9.]+)x\s*', r' @\1x ', d)
+            d = d.replace(" [Built-in]", " [int]").replace(" [External]", " [ext]")
+            d = re.sub(r'\s+', ' ', d).strip()
+        lines.append(kv("󰍹", "Pantalla", d, color="system"))
 
     lines.append("")
     lines.append(st.section("▸ Recursos"))
@@ -1485,7 +1499,7 @@ def build_info_lines(
 
     # Carga CPU
     cpu_bar_s = _fmt_bar_pct(st, snap.cpu_usage_total, 100.0, width=bw)
-    lines.append(kv("󰓅", "Carga CPU", cpu_bar_s, color="cpu", formatted=True))
+    lines.append(kv("󰓅", "Load CPU", cpu_bar_s, color="cpu", formatted=True))
 
     # GPU
     gpu = snap.gpu
@@ -1536,6 +1550,8 @@ def build_info_lines(
             "Full": "Llena",
         }
         status = status_map.get(battery.status, battery.status or "Desconocido")
+        if compact:
+            status = {"Cargando": "Carg", "Descargando": "Desc", "Sin cargar": "Sin c", "Llena": "Full"}.get(status, status)
         percent = battery.percent
         battery_color = "#9ece6a" if percent >= 40 else ("#e0af68" if percent >= 20 else "#f7768e")
         filled = max(0, min(bw, int(round((percent / 100.0) * bw))))
