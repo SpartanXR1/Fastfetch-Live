@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.12"
+__version__ = "0.0.13"
 
 import argparse
 import fcntl
@@ -1404,14 +1404,11 @@ def build_info_lines(
     label_width = 12 if compact else 14
     value_separator = " › " if compact else "  ›  "
 
-    def fit_line(line: str) -> str:
-        return _truncate_terminal_text(line, available_width)
-
-    # Título: se conserva en una sola línea para impedir desplazamientos horizontales.
+    # Título
     user = snap.username or "user"
     host = snap.hostname or "host"
     title = f"{st.title_user(user)}{st.title_at('@')}{st.title_host(host)}"
-    lines.append(fit_line(title))
+    lines.append(title)
 
     if not compact:
         sep_len = max(14, visible_len(user) + 1 + visible_len(host))
@@ -1428,13 +1425,13 @@ def build_info_lines(
         label_s = _icon_label(st, icon, label, width=label_width, color=color)
         separator_s = st.sep(value_separator)
         prefix = f"{label_s}{separator_s}"
-        value_room = max(1, available_width - visible_len(prefix))
-        value_s = _truncate_terminal_text(value, value_room)
         if value_color and not formatted:
-            value_s = st.color(value_color, value_s)
+            value_s = st.color(value_color, value)
         elif not formatted:
-            value_s = st.value(value_s)
-        return fit_line(f"{prefix}{value_s}")
+            value_s = st.value(value)
+        else:
+            value_s = value
+        return f"{prefix}{value_s}"
 
 
     # Sistema: cada dato permanece en su propia fila; solo se acortan valores largos.
@@ -1570,7 +1567,7 @@ def build_info_lines(
             lines.append("")
         lines.append(st.muted("ESC para salir" if compact else "Presiona ESC para salir"))
 
-    return [fit_line(line) for line in lines]
+    return lines
 
 # -------------------------
 # Terminal / image helpers
@@ -2121,8 +2118,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
     if once:
         snap, _cur = collect_snapshot(prev_stat)
         cols_now = get_term_size()[1]
-        bw = _bar_width_for(max(10, cols_now - 2))
-        for line in _build_info(snap, max(10, cols_now - 2)):
+        available = max(10, cols_now - 2)
+        for line in fit_info_lines(_build_info(snap, available), available):
             print(line)
         return 0
 
@@ -2132,8 +2129,8 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
             cols_now = get_term_size()[1]
-            bw = _bar_width_for(max(10, cols_now - 2))
-            for line in _build_info(snap, max(10, cols_now - 2)):
+            available = max(10, cols_now - 2)
+            for line in fit_info_lines(_build_info(snap, available), available):
                 print(line)
             print("---")
             time.sleep(interval)
