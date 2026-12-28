@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.15"
+__version__ = "0.0.21"
 
 import argparse
 import fcntl
@@ -1596,102 +1596,88 @@ def build_info_lines(
     snap: Snapshot,
     st: Style,
     show_exit_hint: bool = False,
-    bar_width: int = 8,
+    bar_width: int = 14,
     available_width: int = 120,
     compact: Optional[bool] = None,
 ) -> List[str]:
-    """Panel con las secciones encerradas en cuadros de bordes redondeados."""
-    width = max(24, min(available_width, 43))
-    inner = width - 4
-    blue, violet = "#7aa2f7", "#bb9af7"
-    green, amber, red = "#9ece6a", "#e0af68", "#f7768e"
-    border, text = "#a9b1d6", "#c0caf5"
+    """Panel con secciones enmarcadas arriba y abajo."""
+    width = max(20, min(available_width, 52))
+    bw = max(6, min(bar_width, 10))
+    blue, cyan, violet = "#7aa2f7", "#7dcfff", "#bb9af7"
+    green, amber, teal = "#9ece6a", "#e0af68", "#2ac3de"
+    border = "#565f89"
 
-    def row(icon: str, label: str, value: str, color: str = blue) -> str:
-        return f"{st._fg(color, icon + ' ' + label + ':')} {value}"
+    def row(icon: str, label: str, value: str, color: str = blue, sep: str = ": ") -> str:
+        return f"{st._fg(color, icon + ' ' + label)}{st.value(sep)}{value}"
 
-    def box(title: str, content: List[str]) -> List[str]:
-        head = f"[ {title} ]"
-        fill = max(1, width - len(head) - 4)
-        out = [st._fg(border, "╭ ") + st._fg_bold(text, head) + " "
-               + st._fg(border, "─" * fill + "╮")]
-        side = st._fg(border, "│")
-        for item in [""] + content:
-            for part in _wrap_ansi_with_continuation(item, inner, inner - 2, 2):
-                part = _truncate_terminal_text(part, inner)
-                pad = " " * max(0, inner - visible_len(part))
-                out.append(f"{side} {part}{pad} {side}")
-        out.append(st._fg(border, "╰" + "─" * (width - 2) + "╯"))
-        return out
+    def top(title: str, color: str) -> str:
+        fill = max(1, width - len(title) - 7)
+        return (st._fg(border, "╭ ") + st._fg_bold(color, "▶ " + title) + " "
+                + st._fg(border, "─" * fill + "╮"))
+
+    def bottom() -> str:
+        return st._fg(border, "╰" + "─" * (width - 2) + "╯")
 
     def size(n: float) -> str:
         return human_bytes_si(n).replace(" ", "").rstrip("B")
 
-    def gauge(percent: float, color: str, cells: int = 8) -> str:
-        filled = max(0, min(cells, int(round(percent / 100.0 * cells))))
+    def gauge(percent: float, color: str) -> str:
+        filled = max(0, min(bw, int(round(percent / 100.0 * bw))))
         return ("[" + st._fg(color, "█" * filled)
-                + st._fg("#3b4261", "░" * (cells - filled)) + "]")
+                + st._fg("#3b4261", "░" * (bw - filled)) + "]")
 
-    def usage(icon: str, label: str, color: str, used: float, total: float) -> str:
+    def usage(used: float, total: float) -> str:
         p = pct(used, total)
-        level = _pct_color(st, p)
-        return (f"{st._fg(color, f'{icon} {label + chr(58):<7}')}{gauge(p, level)} "
-                f"{st._fg(level, f'{p:>2.0f}%')} {st.sep('|')} "
-                f"{st.value(f'{size(used)} / {size(total)}')}")
+        color = _pct_color(st, p)
+        return (f"{gauge(p, color)} {st.value(f'{size(used)} / {size(total)}')} "
+                f"{st._fg(color, f'({p:.0f}%)')}")
 
-    # Sistema
-    system: List[str] = []
+    lines = [
+        st.title_user(snap.username or "user") + st.title_at("@")
+        + st.title_host(snap.hostname or "host"),
+        row("\uf303", "OS", st.value(snap.os_name)),
+        "",
+        st._fg(border, "╒" + "═" * (width - 2) + "╕"),
+        "",
+        top("SISTEMA", cyan),
+        "",
+    ]
     if snap.host:
-        system.append(row("󰌢", "Equipo", st.value(snap.host)))
-    system.append(row("\uf013", "Kernel", st.value(snap.kernel.replace("Linux ", "", 1))))
-    system.append("")
-    system.append(row("\uf017", "Activo", st.value(_fmt_uptime_compact(snap.uptime_s))))
+        lines.append(row("󰌢", "Equipo", st.value(snap.host)))
+    lines.append(row("\uf013", "Kernel", st.value(snap.kernel.replace("Linux ", "", 1))))
+    lines.append(row("\uf017", "Activo", st.value(_fmt_uptime_compact(snap.uptime_s))))
+
     shell = snap.shell
     if snap.term:
         shell = f"{shell} ({snap.term})".strip()
-    system.append(row("\uf120", "Shell", st.value(shell)))
-    system.append("")
     wm = snap.wm.replace(" (Wayland)", "").replace(" (X11)", "")
+    shell_line = row("\uf120", "Shell", st.value(shell))
     if wm:
-        system.append(row("\uf2d0", "WM", st.value(wm)))
-    if snap.packages:
-        pkgs = (snap.packages.replace(" (flatpak-system)", " fp")
-                .replace(" (flatpak-user)", " fp-u").replace(" (pacman)", " pac"))
-        system.append(row("󰏖", "Paquetes", st.value(pkgs)))
-    if snap.displays:
-        parsed = []
-        for disp in snap.displays:
-            m = re.match(r'(\d+x\d+)(?: @ ([0-9.]+)x)?(?: in (\d+)")?, ([0-9.]+) Hz', disp)
-            if m:
-                res, scale, inches, hz = m.groups()
-                short = res + (f"@{scale}x" if scale else "")
-                short += f' ({inches}")' if inches else ""
-                parsed.append((short, hz))
-            else:
-                parsed.append((disp, ""))
-        rates = {hz for _, hz in parsed}
-        if len(rates) == 1 and "" not in rates:
-            screens = " • ".join(d for d, _ in parsed) + f" [{rates.pop()}Hz]"
-        else:
-            screens = " • ".join(f"{d} [{hz}Hz]" if hz else d for d, hz in parsed)
-        system.append(row("󰍹", "Pantallas", st.value(screens)))
+        shell_line += st.value(" | ") + st._fg(blue, "WM") + st.value(f": {wm}")
+    lines.append(shell_line)
 
-    # Recursos
-    cpu = re.sub(r"\((R|TM)\)|\bCPU\b|\bProcessor\b", "", snap.cpu_model)
-    cpu = re.sub(r"^\s*Intel\s+Core\s+", "", cpu)
-    cpu = re.sub(r"\s+", " ", cpu).strip()
+    if snap.packages:
+        pkgs = (snap.packages.replace(" (flatpak-system)", " fp-sys")
+                .replace(" (flatpak-user)", " fp-user").replace(" (pacman)", " pac"))
+        lines.append(row("󰏖", "Paquetes", st.value(pkgs)))
+    if snap.displays:
+        lines.append(row("󰍹", "Pantallas", "", sep=":"))
+        for disp in snap.displays:
+            d = re.sub(r"\s*@\s*([0-9.]+)x", r" @\1x", disp)
+            d = d.replace("[Built-in]", "[int]").replace("[External]", "[ext]")
+            lines.append("  " + st.value(f"- {d}"))
+    lines += [bottom(), "", top("RECURSOS", violet), ""]
+
+    cpu = re.sub(r"\((R|TM)\)", "", snap.cpu_model).strip()
     if snap.cpu_threads:
-        cpu += f" ({snap.cpu_threads}T)"
+        cpu += f" • {snap.cpu_threads}T"
     freq = avg_freq_mhz(snap.cpu_freqs_khz)
     if freq > 0:
-        cpu += f" @ {freq / 1000.0:.1f}GHz"
+        cpu += f" • {freq / 1000.0:.1f}GHz"
     if snap.cpu_temp is not None:
-        cpu += f" [{snap.cpu_temp:.0f}°C]"
-    resources = [
-        row("\uf2db", "CPU", st.value(cpu)),
-        "  " + st.value(f"(Load: {snap.cpu_usage_total:.0f}%)"),
-        "",
-    ]
+        cpu += f" • {snap.cpu_temp:.0f}°C"
+    load = st._fg(violet, f"(Load: {snap.cpu_usage_total:.0f}%)")
+    lines.append(row("\uf2db", "CPU", f"{st.value(cpu)} {load}"))
 
     gpu = snap.gpu.name
     if snap.gpu.driver:
@@ -1699,51 +1685,37 @@ def build_info_lines(
     if snap.gpu.freq_mhz is not None:
         gpu += f" @ {snap.gpu.freq_mhz / 1000.0:.1f}GHz"
     if snap.gpu.temp_c is not None:
-        gpu += f" [{snap.gpu.temp_c:.0f}°C]"
-    resources += [row("󰾲", "GPU", st.value(gpu), violet), ""]
+        gpu += f" • {snap.gpu.temp_c:.0f}°C"
+    lines.append(row("󰾲", "GPU", st.value(gpu), violet))
 
-    resources.append(usage("\uefc5", "RAM", green, *mem_used(snap.mem)))
+    lines.append(row("\uefc5", "RAM", usage(*mem_used(snap.mem)), green, ":  "))
     swap_u, swap_t = swap_used(snap.mem)
     if swap_t > 0:
-        resources.append(usage("󰓡", "Swap", blue, swap_u, swap_t))
+        lines.append(row("󰓡", "Swap", usage(swap_u, swap_t)))
     else:
-        resources.append(row("󰓡", "Swap", st.value("Desactivada")))
+        lines.append(row("󰓡", "Swap", st.value("Desactivada")))
     for disk in [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]:
-        name = os.path.basename(disk.source) if disk.source else disk.mount
-        resources.append(usage("󰋊", "Disco", amber, disk.used, disk.total))
-        resources.append("  " + st.value(f"[{name}]"))
-    resources.append("")
+        lines.append(row("󰋊", "Disco", usage(disk.used, disk.total), amber, " "))
 
     bat = snap.battery
     if bat and bat.percent is not None:
         estado = {"Charging": "Cargando", "Discharging": "Descargando",
                   "Not charging": "Sin cargar", "Full": "Full"}.get(bat.status, bat.status)
-        color = green if bat.percent >= 40 else (amber if bat.percent >= 20 else red)
-        resources.append(row("\uf240", "Batería",
-                             f"{gauge(bat.percent, color, 10)} "
-                             f"{st._fg(color, f'{bat.percent:.0f}% {estado}')}", amber))
-    last = []
+        color = green if bat.percent >= 40 else (amber if bat.percent >= 20 else "#f7768e")
+        lines.append(row("\uf240", "Batería",
+                         f"{gauge(bat.percent, color)} "
+                         f"{st._fg(color, f'{estado} ({bat.percent:.0f}%)')}", amber))
     if snap.processes is not None:
-        last.append(row("\uf022", "Procesos", st.value(str(snap.processes))))
+        lines.append(row("\uf022", "Procesos", st.value(str(snap.processes))))
     if snap.local_ip:
-        net = f"{st._fg(blue, 'Red:')} {st.value(snap.local_ip)}"
-        last.append(net)
-    if last:
-        resources.append(f" {st.sep('•')} ".join(last))
+        lines.append(row("󰩟", "Red", st._fg(teal, snap.local_ip)))
     if snap.locale:
-        resources.append(row("\uf1ab", "Idioma", st.value(snap.locale)))
+        lines.append(row("\uf1ab", "Idioma", st.value(snap.locale)))
+    lines.append(bottom())
 
-    title = (st._fg_bold("#7dcfff", snap.username or "user") + st.title_at("@")
-             + st._fg_bold("#7dcfff", snap.hostname or "host") + st.sep(" |  ")
-             + st._fg(blue, "\uf303 ") + st._fg_bold(text, snap.os_name))
-    lines = [title, st.sep("─" * width), ""]
-    lines += box("SISTEMA", system)
-    lines.append("")
-    lines += box("RECURSOS", resources)
     if show_exit_hint:
         lines += ["", st.muted("ESC para salir")]
-
-    return [_truncate_terminal_text(line, width) for line in lines]
+    return lines
 
 
 DEFAULT_IMAGE = "/home/spartan/Descargas/fflive.jpeg"
