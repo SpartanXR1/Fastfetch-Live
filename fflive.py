@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.10"
+__version__ = "0.0.11"
 
 import argparse
 import fcntl
@@ -1142,6 +1142,21 @@ ARCH_LOGO = []  # kept for compatibility (no longer used)
 
 
 class Style:
+    """ANSI true-color helpers and semantic Tokyo Night palette."""
+
+    COLORS = {
+        "system": "#7aa2f7",   # azul
+        "cpu": "#7dcfff",      # cian
+        "gpu": "#bb9af7",      # violeta
+        "memory": "#9ece6a",   # verde
+        "swap": "#c0a7e8",     # lavanda
+        "storage": "#e0af68",  # ámbar
+        "battery": "#e0af68", # ámbar
+        "network": "#2ac3de", # turquesa
+        "process": "#7aa2f7",
+        "muted": "#565f89",
+    }
+
     def __init__(self, enabled: bool):
         self.enabled = enabled
 
@@ -1168,6 +1183,11 @@ class Style:
         b = int(hex_color[4:6], 16)
         return f"\033[1;38;2;{r};{g};{b}m{text}\033[0m"
 
+    def color(self, name: str, text: str, bold: bool = False) -> str:
+        """Aplica un color semántico sin duplicar la lógica ANSI."""
+        color = self.COLORS.get(name, self.COLORS["system"])
+        return self._fg_bold(color, text) if bold else self._fg(color, text)
+
     def bold(self, t: str) -> str: return self._wrap("1", t)
     def dim(self, t: str) -> str: return self._wrap("2", t)
     def cyan(self, t: str) -> str: return self._wrap("36", t)
@@ -1180,8 +1200,8 @@ class Style:
     def bold_white(self, t: str) -> str: return self._wrap("1;37", t)
     def bold_green(self, t: str) -> str: return self._wrap("1;32", t)
 
-    # Tokyo Night palette (matches user's fastfetch config)
-    def key(self, t: str) -> str: return self._fg("#7aa2f7", t)
+    # Paleta base Tokyo Night.
+    def key(self, t: str) -> str: return self.color("system", t)
     def title_user(self, t: str) -> str: return self._fg_bold("#bb9af7", t)
     def title_host(self, t: str) -> str: return self._fg_bold("#7aa2f7", t)
     def title_at(self, t: str) -> str: return self._fg("#c0caf5", t)
@@ -1189,8 +1209,7 @@ class Style:
     def output(self, t: str) -> str: return self._fg("#c0caf5", t)
     def value(self, t: str) -> str: return self._fg("#c0caf5", t)
     def section(self, t: str) -> str: return self._fg_bold("#7dcfff", t)
-    def muted(self, t: str) -> str: return self._fg("#565f89", t)
-
+    def muted(self, t: str) -> str: return self.color("muted", t)
 
 def _pct_color(st: Style, p: float) -> str:
     if p < 60:
@@ -1244,6 +1263,77 @@ def _fmt_bar_used_total(st: Style, used: float, total: float, width: int = 18) -
     pct_s = color_for_pct(st, p100, f"({p100:.0f}%)")
     return f" {bar_s}  {human_bytes_si(used)} / {human_bytes_si(total)} {pct_s}"
 
+def _fmt_bar_used_total_compact(st: Style, used: float, total: float, width: int = 8) -> str:
+    """Formato compacto de uso/total para terminales con poco ancho."""
+    p100 = pct(used, total)
+    bar_s = render_bar(st, used, total, width=width)
+
+    def short_size(value: float) -> str:
+        return (
+            human_bytes_si(value)
+            .replace(" GB", "G")
+            .replace(" MB", "M")
+            .replace(" KB", "K")
+            .replace(" bytes", "B")
+        )
+
+    pct_s = color_for_pct(st, p100, f"({p100:.0f}%)")
+    return f" {bar_s} {short_size(used)}/{short_size(total)} {pct_s}"
+
+
+def _truncate_terminal_text(value: str, max_width: int) -> str:
+    """Recorta una línea por celdas de terminal y conserva sus secuencias ANSI."""
+    if max_width <= 0:
+        return ""
+    if visible_len(value) <= max_width:
+        return value
+
+    result: List[str] = []
+    used = 0
+    index = 0
+    active_sgr = False
+    while index < len(value):
+        if value[index] == "\x1b" and index + 1 < len(value) and value[index + 1] == "[":
+            end = index + 2
+            while end < len(value) and not value[end].isalpha():
+                end += 1
+            if end < len(value):
+                end += 1
+            sequence = value[index:end]
+            result.append(sequence)
+            if sequence.endswith("m"):
+                active_sgr = sequence != "\033[0m"
+            index = end
+            continue
+
+        char = value[index]
+        char_width = _char_width(char)
+        if used + char_width > max_width - 1:
+            break
+        result.append(char)
+        used += char_width
+        index += 1
+
+    result.append("…")
+    if active_sgr:
+        result.append("\033[0m")
+    return "".join(result)
+
+
+def _fmt_uptime_compact(seconds: float) -> str:
+    """Uptime abreviado para evitar que las etiquetas invadan otras columnas."""
+    total_minutes = max(0, int(seconds)) // 60
+    days, rem = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes or not parts:
+        parts.append(f"{minutes}m")
+    return " ".join(parts)
+
 
 def _fmt_uptime_short(seconds: float) -> str:
     s = int(max(0, seconds))
@@ -1272,17 +1362,22 @@ def _fmt_uptime_short(seconds: float) -> str:
     return ", ".join(parts)
 
 
-def _icon_label(st: Style, icon: str, label: str, width: int = 14) -> str:
-    # fastfetch "both-1" style: icon + space + label, padded to width
+def _icon_label(
+    st: Style,
+    icon: str,
+    label: str,
+    width: int = 14,
+    color: Optional[str] = None,
+) -> str:
+    """Renderiza una etiqueta alineada con el color de su recurso."""
     text = f"{icon} {label}"
-    # pad by visible chars
-    pad = max(0, width - len(text))
+    pad = max(0, width - visible_len(text))
     padded = text + (" " * pad)
-    return st.key(padded)
+    return st.color(color, padded) if color else st.key(padded)
 
 
 def _bar_width_for(available: int) -> int:
-    # Thinner bars on narrow/responsive terminals so lines fit without wrapping/scroll.
+    """Mantiene los puntos de adaptación originales de las gráficas."""
     if available >= 90:
         return 14
     if available >= 72:
@@ -1292,146 +1387,191 @@ def _bar_width_for(available: int) -> int:
     return 6
 
 
-def build_info_lines(snap: Snapshot, st: Style, show_exit_hint: bool = False, bar_width: int = 18) -> List[str]:
+def build_info_lines(
+    snap: Snapshot,
+    st: Style,
+    show_exit_hint: bool = False,
+    bar_width: int = 18,
+    available_width: int = 120,
+    compact: Optional[bool] = None,
+) -> List[str]:
+    """Construye el panel; el modo compacto reduce el texto, nunca agrupa filas."""
     lines: List[str] = []
+    if compact is None:
+        compact = available_width <= 78
     bw = max(6, bar_width)
-    lw = 12 if bw <= 10 else 14  # label width (compact on narrow)
+    # 12 celdas compactas: cubre tambien etiquetas largas como "Escritorio".
+    label_width = 12 if compact else 14
+    value_separator = " › " if compact else "  ›  "
 
-    # Title
+    def fit_line(line: str) -> str:
+        return _truncate_terminal_text(line, available_width)
+
+    # Título: se conserva en una sola línea para impedir desplazamientos horizontales.
     user = snap.username or "user"
     host = snap.hostname or "host"
-    lines.append(f"{st.title_user(user)}{st.title_at('@')}{st.title_host(host)}")
+    title = f"{st.title_user(user)}{st.title_at('@')}{st.title_host(host)}"
+    lines.append(fit_line(title))
 
-    # Separator
-    sep_len = max(14, len(user) + 1 + len(host))
-    lines.append(st.sep("─" * sep_len))
+    if not compact:
+        sep_len = max(14, visible_len(user) + 1 + visible_len(host))
+        lines.append(st.sep("─" * min(sep_len, max(1, available_width))))
 
-    def kv(icon: str, label: str, value: str) -> str:
-        return f"{_icon_label(st, icon, label, width=lw)}{st.sep('  ›  ')}{st.value(value)}"
+    def kv(
+        icon: str,
+        label: str,
+        value: str,
+        color: Optional[str] = None,
+        value_color: Optional[str] = None,
+        formatted: bool = False,
+    ) -> str:
+        label_s = _icon_label(st, icon, label, width=label_width, color=color)
+        separator_s = st.sep(value_separator)
+        prefix = f"{label_s}{separator_s}"
+        value_room = max(1, available_width - visible_len(prefix))
+        value_s = _truncate_terminal_text(value, value_room)
+        if value_color and not formatted:
+            value_s = st.color(value_color, value_s)
+        elif not formatted:
+            value_s = st.value(value_s)
+        return fit_line(f"{prefix}{value_s}")
 
-    # System info (matches fastfetch config.jsonc)
-    lines.append(kv("", "Sistema", snap.os_name))
+
+    # Sistema: cada dato permanece en su propia fila; solo se acortan valores largos.
+    lines.append(st.section("▸ Sistema"))
+    if not compact:
+        lines.append(st.muted("·" * min(14, available_width)))
+    lines.append(kv("", "Sistema", snap.os_name, color="system"))
     if snap.host:
-        lines.append(kv("󰌢", "Equipo", snap.host))
-    lines.append(kv("", "Kernel", snap.kernel))
-    lines.append(kv("", "Activo", _fmt_uptime_short(snap.uptime_s)))
+        lines.append(kv("󰌢", "Equipo", snap.host, color="system"))
+    lines.append(kv("", "Kernel", snap.kernel, color="system"))
+    uptime = _fmt_uptime_compact(snap.uptime_s) if compact else _fmt_uptime_short(snap.uptime_s)
+    lines.append(kv("", "Activo", uptime, color="system"))
     if snap.packages:
-        lines.append(kv("󰏖", "Paquetes", snap.packages))
+        lines.append(kv("󰏖", "Paquetes", snap.packages, color="system"))
+    # Mantener una fila por dato: evita que Shell/Terminal o Escritorio/WM
+    # compartan una línea y que el segundo campo se desplace al ajustarse.
     if snap.shell:
-        lines.append(kv("", "Shell", snap.shell))
+        lines.append(kv("", "Shell", snap.shell, color="system"))
     if snap.term:
-        lines.append(kv("", "Terminal", snap.term))
+        lines.append(kv("", "Terminal", snap.term, color="system"))
     if snap.de:
-        lines.append(kv("", "Escritorio", snap.de))
+        lines.append(kv("", "Escritorio", snap.de, color="system"))
     if snap.wm:
-        lines.append(kv("", "WM", snap.wm))
+        lines.append(kv("", "WM", snap.wm, color="system"))
     for disp in snap.displays:
-        lines.append(kv("󰍹", "Pantalla", disp))
+        lines.append(kv("󰍹", "Pantalla", disp, color="system"))
 
-    if bw <= 10:
+    if compact or bw <= 10:
         lines.append(st.section("▸ Recursos"))
     else:
         lines.append("")
         lines.append(st.section("▸ Recursos"))
-        lines.append(st.muted("·" * 14))
+        lines.append(st.muted("·" * min(14, available_width)))
 
     # CPU
     cpu_val = snap.cpu_model
-    if snap.cpu_threads:
+    if compact:
+        cpu_val = cpu_val.replace("(R)", "").replace("(TM)", "")
+        cpu_val = re.sub(r"\s+", " ", cpu_val).strip()
+        if snap.cpu_threads:
+            cpu_val += f" · {snap.cpu_threads}T"
+    elif snap.cpu_threads:
         cpu_val += f" ({snap.cpu_threads})"
+
     freq = avg_freq_mhz(snap.cpu_freqs_khz)
     if freq > 0:
-        ghz = freq / 1000.0
-        cpu_val += f" @ {ghz:.2f} GHz"
+        cpu_val += f" · {freq / 1000.0:.1f}GHz" if compact else f" @ {freq / 1000.0:.2f} GHz"
     if snap.cpu_temp is not None:
-        cpu_val += f" - {snap.cpu_temp:.1f}°C"
-    lines.append(kv("", "CPU", cpu_val))
+        cpu_val += f" · {snap.cpu_temp:.0f}°C" if compact else f" - {snap.cpu_temp:.1f}°C"
+    lines.append(kv("", "CPU", cpu_val, color="cpu", value_color="cpu"))
 
-    # CPU usage bar
-    cpu_p = snap.cpu_usage_total
-    cpu_bar_s = _fmt_bar_pct(st, cpu_p, 100.0, width=bw)
-    lines.append(f"{_icon_label(st, '󰓅', 'Carga CPU', width=lw)}{st.sep('  ›  ')}{cpu_bar_s}")
+    # Carga CPU
+    cpu_bar_s = _fmt_bar_pct(st, snap.cpu_usage_total, 100.0, width=bw)
+    lines.append(kv("󰓅", "Carga CPU", cpu_bar_s, color="cpu", formatted=True))
 
     # GPU
-    g = snap.gpu
-    gpu_val = g.name
-    if g.driver:
-        gpu_val += f" ({g.driver})"
-    if g.freq_mhz is not None:
-        ghz = g.freq_mhz / 1000.0
-        if ghz >= 1:
-            gpu_val += f" @ {ghz:.2f} GHz"
-        else:
-            gpu_val += f" @ {g.freq_mhz / 1000.0:.2f} GHz"
-    if g.temp_c is not None:
-        gpu_val += f" · {g.temp_c:.0f}°C"
-    lines.append(kv("󰾲", "GPU", gpu_val))
+    gpu = snap.gpu
+    gpu_val = gpu.name
+    if gpu.driver:
+        gpu_val += f" ({gpu.driver})"
+    if gpu.freq_mhz is not None:
+        gpu_val += f" @ {gpu.freq_mhz / 1000.0:.1f}GHz" if compact else f" @ {gpu.freq_mhz / 1000.0:.2f} GHz"
+    if gpu.temp_c is not None:
+        gpu_val += f" · {gpu.temp_c:.0f}°C"
+    lines.append(kv("󰾲", "GPU", gpu_val, color="gpu", value_color="gpu"))
 
-    # RAM
-    mu, mt = mem_used(snap.mem)
-    lines.append(f"{_icon_label(st, '', 'RAM', width=lw)}{st.sep('  ›  ')}{_fmt_bar_used_total(st, mu, mt, width=bw)}")
-
-    # Swap
-    su, stt = swap_used(snap.mem)
-    if stt > 0:
-        lines.append(f"{_icon_label(st, '󰓡', 'Swap', width=lw)}{st.sep('  ›  ')}{_fmt_bar_used_total(st, su, stt, width=bw)}")
+    # RAM y Swap
+    mem_used_value, mem_total_value = mem_used(snap.mem)
+    if compact:
+        ram_bar = _fmt_bar_used_total_compact(st, mem_used_value, mem_total_value, width=bw)
     else:
-        lines.append(kv("󰓡", "Swap", "Disabled"))
+        ram_bar = _fmt_bar_used_total(st, mem_used_value, mem_total_value, width=bw)
+    lines.append(kv("", "RAM", ram_bar, color="memory", formatted=True))
 
-    # Disks (match fastfetch config: show /)
-    shown = [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]
-    for d in shown:
-        bar_s = _fmt_bar_used_total(st, d.used, d.total, width=bw)
-        disk_name = os.path.basename(d.source) if d.source else d.mount
-        name_s = st.value(disk_name)
-        lines.append(f"{_icon_label(st, '', 'Disco', width=lw)}{st.sep('  ›  ')}{bar_s} {name_s}")
+    swap_used_value, swap_total_value = swap_used(snap.mem)
+    if swap_total_value > 0:
+        if compact:
+            swap_bar = _fmt_bar_used_total_compact(st, swap_used_value, swap_total_value, width=bw)
+        else:
+            swap_bar = _fmt_bar_used_total(st, swap_used_value, swap_total_value, width=bw)
+        lines.append(kv("󰓡", "Swap", swap_bar, color="swap", formatted=True))
+    else:
+        lines.append(kv("󰓡", "Swap", "Desactivada", color="swap"))
 
-    # Battery (laptop)
-    b = snap.battery
-    if b and b.percent is not None:
+    # Disco
+    shown_disks = [disk for disk in snap.disks if disk.mount == "/"] or snap.disks[:1]
+    for disk in shown_disks:
+        if compact:
+            disk_bar = _fmt_bar_used_total_compact(st, disk.used, disk.total, width=bw)
+        else:
+            disk_bar = _fmt_bar_used_total(st, disk.used, disk.total, width=bw)
+        disk_name = os.path.basename(disk.source) if disk.source else disk.mount
+        lines.append(kv("", "Disco", f"{disk_bar} {disk_name}", color="storage", formatted=True))
+
+    # Batería
+    battery = snap.battery
+    if battery and battery.percent is not None:
         status_map = {
             "Charging": "Cargando",
             "Discharging": "Descargando",
             "Not charging": "Sin cargar",
             "Full": "Llena",
         }
-        status_s = status_map.get(b.status, b.status or "Desconocido")
-        p = b.percent
-        if p >= 40:
-            col = "#9ece6a"
-        elif p >= 20:
-            col = "#e0af68"
-        else:
-            col = "#f7768e"
-        filled = int(round((p / 100.0) * bw))
-        filled = max(0, min(bw, filled))
+        status = status_map.get(battery.status, battery.status or "Desconocido")
+        percent = battery.percent
+        battery_color = "#9ece6a" if percent >= 40 else ("#e0af68" if percent >= 20 else "#f7768e")
+        filled = max(0, min(bw, int(round((percent / 100.0) * bw))))
         elapsed = "█" * filled
         remaining = "░" * (bw - filled)
         if st.enabled:
-            bar_s = st._fg(col, elapsed) + st._fg("#3b4261", remaining)
-            pct_s = st._fg(col, f"({p:.0f}%)")
+            bar_s = st._fg(battery_color, elapsed) + st._fg("#3b4261", remaining)
+            pct_s = st._fg(battery_color, f"({percent:.0f}%)")
         else:
             bar_s = elapsed + remaining
-            pct_s = f"({p:.0f}%)"
-        lines.append(f"{_icon_label(st, '', 'Batería', width=lw)}{st.sep('  ›  ')} {bar_s}  {st.value(status_s)} {pct_s}")
+            pct_s = f"({percent:.0f}%)"
+        battery_value = f" {bar_s} {status} {pct_s}"
+        lines.append(kv("", "Batería", battery_value, color="battery", formatted=True))
 
-    # Processes
+    # Procesos, red e idioma
     if snap.processes is not None:
-        lines.append(kv("", "Procesos", str(snap.processes)))
+        lines.append(kv("", "Procesos", str(snap.processes), color="process"))
 
-    if bw > 10:
+    if bw > 10 and not compact:
         lines.append("")
+    # Red e idioma también conservan la misma columna que el resto del panel.
     if snap.local_ip:
-        lines.append(kv("󰩟", "Red", snap.local_ip))
+        lines.append(kv("󰩟", "Red", snap.local_ip, color="network", value_color="network"))
     if snap.locale:
-        lines.append(kv("", "Idioma", snap.locale))
+        lines.append(kv("", "Idioma", snap.locale, color="system"))
 
     if show_exit_hint:
-        if bw > 10:
+        if bw > 10 and not compact:
             lines.append("")
-        lines.append(st.muted("Presiona ESC para salir"))
+        lines.append(st.muted("ESC para salir" if compact else "Presiona ESC para salir"))
 
-    return lines
+    return [fit_line(line) for line in lines]
+
 # -------------------------
 # Terminal / image helpers
 # -------------------------
@@ -1702,11 +1842,10 @@ def _char_width(ch: str) -> int:
         return 0
     if unicodedata.combining(ch):
         return 0
-    # Private Use Area (Nerd Font icons) - usually 2 terminal cells
-    if (0xE000 <= o <= 0xF8FF or
-        0xF0000 <= o <= 0xFFFFD or
-        0x100000 <= o <= 0x10FFFD):
-        return 2
+    # Los iconos Nerd Font del area privada Unicode ocupan normalmente
+    # una celda en Kitty y en la mayoria de emuladores modernos. Contarlos
+    # como dos provoca que cada etiqueta calcule mal su columna de valores.
+    # Los caracteres realmente anchos (CJK, etc.) se detectan debajo.
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 2
     return 1
@@ -1755,6 +1894,8 @@ def wrap_ansi(s: str, max_w: int) -> list[str]:
             if break_idx is not None:
                 left = cur[:break_idx]
                 right = cur[break_idx + 1:]
+                while right and right[0] == " ":
+                    right.pop(0)
                 sgr = ""
                 for item in left:
                     if item.startswith("\x1b[") and item.endswith("m"):
@@ -1812,22 +1953,23 @@ def fit_info_lines(lines: List[str], max_width: int) -> List[str]:
             cont_indent = visible_len(plain[: sep_idx + 2])
         else:
             cont_indent = 2
-        cont_indent = min(cont_indent, max(0, max_width - 8))
-        rest_width = max(8, max_width - cont_indent)
-        # Only fall back when indent would leave unusable space
-        if rest_width < 12 and max_width >= 14:
-            cont_indent = 2
-            rest_width = max(8, max_width - cont_indent)
+        # No reducir la sangría a dos espacios: eso desalineaba las líneas
+        # continuadas precisamente en terminales estrechas.
+        cont_indent = min(cont_indent, max(0, max_width - 1))
+        rest_width = max(1, max_width - cont_indent)
         first_width = max_width
-        out.extend(_wrap_ansi_with_continuation(line, first_width, rest_width, cont_indent))
-    # Safety: never overflow (prevents image corruption)
-    safe: List[str] = []
-    for line in out:
-        if visible_len(line) > max_width:
-            safe.extend(wrap_ansi(line, max_width))
-        else:
-            safe.append(line)
-    return safe
+        wrapped = _wrap_ansi_with_continuation(line, first_width, rest_width, cont_indent)
+        for index, wrapped_line in enumerate(wrapped):
+            if index > 0 and sep_idx >= 0:
+                # Normalizar la sangría después de cada salto. El algoritmo
+                # de ajuste puede conservar un espacio del punto de corte;
+                # se elimina para que todas las continuaciones comiencen
+                # exactamente en la columna del valor.
+                wrapped_line = (" " * cont_indent) + wrapped_line.lstrip(" ")
+            out.append(_truncate_terminal_text(wrapped_line, max_width))
+    # Seguridad: recortar cualquier exceso sin volver a envolver la línea,
+    # porque un segundo ajuste podría alterar la columna de continuación.
+    return [_truncate_terminal_text(line, max_width) for line in out]
 
 
 def _wrap_ansi_with_continuation(s: str, first_width: int, rest_width: int, indent: int) -> List[str]:
@@ -1866,6 +2008,8 @@ def _wrap_ansi_with_continuation(s: str, first_width: int, rest_width: int, inde
             if break_idx is not None:
                 left = cur[:break_idx]
                 right = cur[break_idx + 1:]  # skip space
+                while right and right[0] == " ":
+                    right.pop(0)
                 # recompute active_sgr at break
                 sgr = ""
                 for item in left:
@@ -1927,45 +2071,6 @@ def render_snapshot_lines(snap: Snapshot, st: Style, width: int = 0) -> List[str
 
 
 
-def render_halfblock(path: str, cols: int, rows: int) -> Optional[List[str]]:
-    # Render image as ANSI half-block lines with truecolor. Stable for side-by-side updates.
-    if not path or not os.path.exists(path):
-        return None
-    pw = max(2, cols)
-    ph = max(2, rows * 2)  # 2 pixel rows per terminal row
-    cmd = [
-        'ffmpeg', '-v', 'error', '-i', path,
-        '-vf', f'scale={pw}:{ph}:flags=lanczos',
-        '-frames:v', '1',
-        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
-    ]
-    try:
-        r = subprocess.run(cmd, capture_output=True, timeout=10)
-        if r.returncode != 0 or not r.stdout:
-            return None
-        px = r.stdout
-        expected = pw * ph * 3
-        if len(px) < expected:
-            return None
-        lines: List[str] = []
-        for y in range(0, ph, 2):
-            parts: List[str] = []
-            for x in range(pw):
-                top = (y * pw + x) * 3
-                bot_y = y + 1
-                if bot_y < ph:
-                    bot = (bot_y * pw + x) * 3
-                    tr, tg, tb = px[top], px[top+1], px[top+2]
-                    br, bg, bb = px[bot], px[bot+1], px[bot+2]
-                else:
-                    tr, tg, tb = px[top], px[top+1], px[top+2]
-                    br, bg, bb = 0, 0, 0
-                parts.append(f"\033[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m\u2580")
-            parts.append("\033[0m")
-            lines.append(''.join(parts))
-        return lines
-    except Exception:
-        return None
 def _supports_color() -> bool:
     if os.environ.get("NO_COLOR"):
         return False
@@ -1991,6 +2096,24 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
     color = _supports_color() and not no_color
     st = Style(enabled=color)
 
+    def _build_info(
+        snap: Snapshot,
+        available_width: int,
+        show_exit_hint: bool = False,
+        compact: Optional[bool] = None,
+    ) -> List[str]:
+        width = max(10, available_width)
+        if compact is None:
+            compact = get_term_size()[0] <= 34 or width <= 78
+        return build_info_lines(
+            snap,
+            st,
+            show_exit_hint=show_exit_hint,
+            bar_width=_bar_width_for(width),
+            available_width=width,
+            compact=compact,
+        )
+
     # initial CPU stat sample
     prev_stat = read_cpu_stat()
     time.sleep(0.1 if once else min(0.15, interval))
@@ -1999,7 +2122,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
         snap, _cur = collect_snapshot(prev_stat)
         cols_now = get_term_size()[1]
         bw = _bar_width_for(max(10, cols_now - 2))
-        for line in build_info_lines(snap, st, bar_width=bw):
+        for line in _build_info(snap, max(10, cols_now - 2)):
             print(line)
         return 0
 
@@ -2010,7 +2133,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
             prev_stat = cur_stat
             cols_now = get_term_size()[1]
             bw = _bar_width_for(max(10, cols_now - 2))
-            for line in build_info_lines(snap, st, bar_width=bw):
+            for line in _build_info(snap, max(10, cols_now - 2)):
                 print(line)
             print("---")
             time.sleep(interval)
@@ -2062,23 +2185,36 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
 
             snap, cur_stat = collect_snapshot(prev_stat)
             prev_stat = cur_stat
-            _provisional_avail = max(10, cols_now - 2)
-            info = build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(_provisional_avail))
-            # Pre-wrap with a conservative width; refined after layout is known.
-            if not first:
+            # Mantener el mismo ancho de panel durante todo el ciclo de vida
+            # del renderizado. Antes, el primer frame se construía con el ancho
+            # reservado junto a la imagen y los siguientes con el ancho total;
+            # fit_info_lines() terminaba creando filas distintas y dejaba
+            # encabezados antiguos visibles.
+            if first:
+                available = max(10, cols_now - 2)
+            else:
+                # Mantener la distribución elegida en el primer frame.
+                # No reconstruir automáticamente el panel tras el primer
+                # refresco: ese segundo renderizado provocaba que el título
+                # y las primeras filas aparecieran duplicados al inicio.
+                # La distribución solo se recalcula cuando cambia el tamaño
+                # de la terminal (caso gestionado arriba).
                 available = max(10, cols_now - info_col - 2)
-                # Self-heal: if side-by-side is too cramped, fall back to stacked/no-image
-                if info_col > 2 and available < 24:
-                    first = True
-                    prev_info = []
-                    img_cols_span = 0
-                    img_rows_span = 0
-                    info_col = 2
-                    info_row_start = 1
-                    force_stacked = True
-                    sys.stdout.write("\033[2J\033[H\033_Ga=d,d=A\033\\")
-                    sys.stdout.flush()
-                    available = max(10, cols_now - info_col - 2)
+
+            # La información viva siempre se genera con el ancho real que
+            # ocupará. Así compact/normal y el número de filas no alternan
+            # entre el primer frame y las actualizaciones posteriores.
+            info = _build_info(snap, available, show_exit_hint=True)
+            _provisional_avail = max(10, cols_now - 2)
+            image_reference_rows = len(build_info_lines(
+                snap,
+                st,
+                show_exit_hint=True,
+                bar_width=_bar_width_for(_provisional_avail),
+                available_width=_provisional_avail,
+                compact=False,
+            ))
+            if not first:
                 info = fit_info_lines(info, available)
 
             if first:
@@ -2088,7 +2224,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     rows_now, cols_now, _xp, _yp = get_term_size()
                     aspect = image_aspect(image_path) or (700 / 1358)  # width/height
                     cw, ch = cell_pixel_size()
-                    img_rows_target = max(6, len(info))
+                    img_rows_target = max(6, image_reference_rows)
                     max_rows_avail = max(6, rows_now - 2)
                     img_rows_target = min(img_rows_target, max_rows_avail)
                     # compute cols from aspect using cell ratio
@@ -2124,18 +2260,12 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                             return p, "sixel", sc, sr
                         return None, "", 0, 0
 
-                    def _try_halfblock():
-                        half = render_halfblock(image_path, img_cols_target, img_rows_target)
-                        return half
-
                     if proto == "kitty":
                         image_payload, image_mode, img_cols_span, img_rows_span = _try_kitty()
                     elif proto == "sixel":
                         image_payload, image_mode, img_cols_span, img_rows_span = _try_sixel()
-                    elif proto == "halfblock":
-                        image_payload = None
                     else:
-                        # auto: kitty -> sixel -> halfblock
+                        # auto: Kitty graphics primero y Sixel como alternativa nativa.
                         image_payload, image_mode, img_cols_span, img_rows_span = _try_kitty()
                         if not image_payload:
                             image_payload, image_mode, img_cols_span, img_rows_span = _try_sixel()
@@ -2143,47 +2273,15 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     if image_payload:
                         info_col = img_cols_span + 4
                     else:
-                        # halfblock fallback or explicit halfblock
-                        half = _try_halfblock() if proto in ("auto", "halfblock") else None
-                        if half:
-                            img_cols_span = img_cols_target
-                            img_rows_span = len(half)
-                            info_col = img_cols_target + 4
-                            available = max(10, cols_now - info_col - 2)
-                            info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
-                            out: List[str] = []
-                            out.append("\033[?2026h")
-                            for i, img_line in enumerate(half):
-                                out.append(f"\033[{i+1};1H")
-                                out.append(img_line)
-                            for i, line in enumerate(info):
-                                row = i + 1
-                                clear_col = 1 if info_col <= 2 else info_col
-                                out.append(f"\033[{row};{clear_col}H\033[K")
-                                out.append(line)
-                            # clear stale rows below if previous frame was taller
-                            total_rows = max(len(info), img_rows_span)
-                            for i in range(len(info), total_rows):
-                                clear_col = 1 if info_col <= 2 else info_col
-                                out.append(f"\033[{i+1};{clear_col}H\033[K")
-                            out.append(f"\033[{max(len(info), img_rows_span) + 1};1H")
-                            out.append("\033[?2026l")
-                            sys.stdout.write("".join(out))
-                            sys.stdout.flush()
-                            first = False
-                            prev_info = list(info)
-                            image_payload = None
-                        else:
-                            img_cols_span = 0
-                            img_rows_span = 0
-                            info_col = 2
+                        # La imagen nunca se reemplaza por bloques Unicode pixelados.
+                        img_cols_span = 0
+                        img_rows_span = 0
+                        info_col = 2
 
                     if first and image_payload:
                         available = max(10, cols_now - info_col - 2)
-                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
-                        out: List[str] = []
-                        out.append("\033[?2026h")
-                        out.append("\033[1;1H")
+                        info = fit_info_lines(_build_info(snap, available, show_exit_hint=True), available)
+                        out: List[str] = ["\033[?2026h", "\033[1;1H"]
                         sys.stdout.write("".join(out))
                         sys.stdout.flush()
                         try:
@@ -2192,7 +2290,9 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                         except Exception:
                             sys.stdout.write(image_payload.decode('ascii', errors='ignore'))
                             sys.stdout.flush()
-                        out = ["\033[?2026h"]
+                        # Continuar la misma transacción sincronizada; no
+                        # volver a activar DECSET 2026 dentro del mismo frame.
+                        out = []
                         for i, line in enumerate(info):
                             row = i + 1
                             clear_col = 1 if info_col <= 2 else info_col
@@ -2211,7 +2311,7 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                     elif first and not image_payload:
                         # no image, just draw info
                         available = max(10, cols_now - info_col - 2)
-                        info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
+                        info = fit_info_lines(_build_info(snap, available, show_exit_hint=True), available)
                         out: List[str] = []
                         out.append("\033[?2026h")
                         for i, line in enumerate(info):
@@ -2225,44 +2325,21 @@ def run_live(interval: float, once: bool, no_color: bool, image_path: str, image
                         first = False
                         prev_info = list(info)
                 else:
-                    # Narrow/responsive: no side-by-side. Try stacked (image on top) so image is still visible.
-                    stacked = None
-                    if image_path and cols_now >= 40:
-                        aspect = image_aspect(image_path) or (700 / 1358)
-                        cw, ch = cell_pixel_size()
-                        max_img_cols = max(10, cols_now - 4)
-                        # smaller image in stacked mode so info still fits without scrolling
-                        img_rows_target = max(6, min(12, max(6, int(max_img_cols / max(0.01, aspect) * (cw / max(1, ch))))))
-                        img_cols_target = max(10, min(max_img_cols, int(img_rows_target * aspect * (ch / max(1, cw)))))
-                        # try halfblock (text) for stacked mode - simple and compatible
-                        stacked = render_halfblock(image_path, img_cols_target, img_rows_target)
-                        if stacked:
-                            img_cols_span = img_cols_target
-                            img_rows_span = len(stacked)
-                            info_col = 2
-                            info_row_start = img_rows_span + 1
-                        else:
-                            img_cols_span = 0
-                            img_rows_span = 0
-                            info_col = 2
-                            info_row_start = 1
-                    available = max(10, cols_now - info_col - 2)
-                    info = fit_info_lines(build_info_lines(snap, st, show_exit_hint=True, bar_width=_bar_width_for(available)), available)
-                    out: List[str] = []
-                    out.append("\033[?2026h")
-                    if stacked:
-                        for i, img_line in enumerate(stacked):
-                            out.append(f"\033[{i+1};1H\033[K")
-                            out.append(img_line)
+                    # En terminales demasiado estrechas se prioriza el texto sin rasterizar la imagen.
+                    img_cols_span = 0
+                    img_rows_span = 0
+                    info_col = 2
+                    info_row_start = 1
+                    available = max(10, cols_now - 4)
+                    info = fit_info_lines(_build_info(snap, available, show_exit_hint=True), available)
+                    out: List[str] = ["\033[?2026h"]
                     for i, line in enumerate(info):
-                        row = info_row_start + i
-                        clear_col = 1 if info_col <= 2 else info_col
-                        out.append(f"\033[{row};{clear_col}H\033[K")
-                        out.append(line)
-                    total_rows = info_row_start - 1 + len(info)
-                    for i in range(total_rows, info_row_start - 1 + max(len(info), len(prev_info))):
                         out.append(f"\033[{i+1};1H\033[K")
-                    out.append(f"\033[{total_rows + 1};1H")
+                        out.append(line)
+                    total_rows = max(len(info), len(prev_info))
+                    for i in range(len(info), total_rows):
+                        out.append(f"\033[{i+1};1H\033[K")
+                    out.append(f"\033[{max(len(info), 1) + 1};1H")
                     out.append("\033[?2026l")
                     sys.stdout.write("".join(out))
                     sys.stdout.flush()
@@ -2347,7 +2424,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"Image path (default: {DEFAULT_IMAGE})")
     p.add_argument("--no-image", action="store_true",
                    help="Disable image rendering")
-    p.add_argument("--protocol", choices=["auto", "kitty", "sixel", "halfblock"], default="auto",
+    p.add_argument("--protocol", choices=["auto", "kitty", "sixel"], default="auto",
                    help="Image protocol (default: auto)")
     return p
 
