@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.18"
+__version__ = "0.0.19"
 
 import argparse
 import fcntl
@@ -1602,7 +1602,7 @@ def build_info_lines(
 ) -> List[str]:
     """Panel con secciones enmarcadas arriba y abajo."""
     width = max(20, min(available_width, 52))
-    bw = max(6, min(bar_width, 14))
+    bw = max(6, min(bar_width, 10))
     blue, cyan, violet = "#7aa2f7", "#7dcfff", "#bb9af7"
     green, amber, teal = "#9ece6a", "#e0af68", "#2ac3de"
     border = "#565f89"
@@ -1695,9 +1695,7 @@ def build_info_lines(
     else:
         lines.append(row("󰓡", "Swap", st.value("Desactivada")))
     for disk in [d for d in snap.disks if d.mount == "/"] or snap.disks[:1]:
-        name = os.path.basename(disk.source) if disk.source else disk.mount
         lines.append(row("󰋊", "Disco", usage(disk.used, disk.total), amber, " "))
-        lines.append("  " + st.value(name))
 
     bat = snap.battery
     if bat and bat.percent is not None:
