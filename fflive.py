@@ -7,7 +7,7 @@ No external dependencies (stdlib only).
 
 from __future__ import annotations
 
-__version__ = "0.0.11"
+__version__ = "0.0.12"
 
 import argparse
 import fcntl
@@ -1441,6 +1441,7 @@ def build_info_lines(
     lines.append(st.section("▸ Sistema"))
     if not compact:
         lines.append(st.muted("·" * min(14, available_width)))
+    lines.append("")
     lines.append(kv("", "Sistema", snap.os_name, color="system"))
     if snap.host:
         lines.append(kv("󰌢", "Equipo", snap.host, color="system"))
@@ -1462,12 +1463,11 @@ def build_info_lines(
     for disp in snap.displays:
         lines.append(kv("󰍹", "Pantalla", disp, color="system"))
 
-    if compact or bw <= 10:
-        lines.append(st.section("▸ Recursos"))
-    else:
-        lines.append("")
-        lines.append(st.section("▸ Recursos"))
+    lines.append("")
+    lines.append(st.section("▸ Recursos"))
+    if not compact and bw > 10:
         lines.append(st.muted("·" * min(14, available_width)))
+    lines.append("")
 
     # CPU
     cpu_val = snap.cpu_model
